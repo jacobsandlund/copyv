@@ -102,6 +102,9 @@ const GlobalContext = struct {
     /// The indent setting for slices created in this run whose tags do not
     /// state one.
     new_slice_indent: ?IndentSetting = null,
+    /// Counts the slices a migration had to leave as they were because their
+    /// pinned source could not be fetched.
+    unmigrated: *usize,
 };
 
 const ShaCacheKey = struct { platform: Platform, repo: []const u8, ref: []const u8 };
@@ -734,7 +737,7 @@ fn skipSliceAfterFetchError(
 const LocalSlice = struct {
     /// The lines between the begin and end tags.
     body: []const u8,
-    /// Everything from the begin tag through the end tag.
+    /// Everything from the begin tag through the end tag and its line ending.
     tagged: []const u8,
     end_line: []const u8,
 };
@@ -755,7 +758,7 @@ fn readLocalSlice(
     const end = end_line.ptr - lines.buffer.ptr;
     return .{
         .body = lines.buffer[body_start..@max(body_start, end - 1)],
-        .tagged = lines.buffer[begin .. end + end_line.len],
+        .tagged = lines.buffer[begin .. end + end_line.len + @intFromBool(lines.peek() != null)],
         .end_line = end_line,
     };
 }
@@ -772,31 +775,31 @@ fn migrateSlice(
     current_line: []const u8,
     tag_indent: Indent,
     indent: Indent,
-    base: FormattedBase,
+    base: ?FormattedBase,
+    force_eol: ?Eol,
 ) !SliceStatus {
     const begin_line_number = fc.line_number;
     const local = readLocalSlice(fc, lines, current_line, indent);
-    const current_slice = try eol_module.canonicalize(allocator, local.body);
-    const reindented = try reindentLocal(allocator, fc, current_slice, base);
+    const reindented = if (base) |formatted|
+        try reindentLocal(allocator, fc, begin_line_number, try eol_module.canonicalize(allocator, local.body), formatted)
+    else
+        null;
     const retagged = !sameIndentSetting(indent, tag_indent);
-    if (reindented == null and !retagged) {
-        try updated_bytes.appendSlice(allocator, local.tagged);
-        try maybeAppendNewline(allocator, updated_bytes, lines);
-        return .untouched;
-    }
-
-    const line_end = current_line.len - std.mem.trimEnd(u8, current_line, "\r").len;
+    const begin_text = std.mem.trimEnd(u8, current_line, "\r");
     if (retagged) {
-        const contents = try tagContentsWithIndent(allocator, fc, match, current_line, indent);
-        try appendTag(allocator, updated_bytes, indent, match.comment, contents);
-    } else {
-        try updated_bytes.appendSlice(allocator, current_line[0 .. current_line.len - line_end]);
+        const payload = tagPayload(match, begin_text);
+        const contents = try tagContentsWithIndent(allocator, fc, payload, indent);
+        try updated_bytes.appendSlice(allocator, match.prefix);
+        try updated_bytes.appendSlice(allocator, contents);
+        try updated_bytes.appendSlice(allocator, begin_text[match.prefix.len + payload.len ..]);
     }
     const body = reindented orelse {
-        try updated_bytes.appendSlice(allocator, local.tagged[current_line.len - line_end ..]);
-        try maybeAppendNewline(allocator, updated_bytes, lines);
-        return .updated;
+        const rest = if (retagged) local.tagged[begin_text.len..] else local.tagged;
+        const converted = if (force_eol) |eol| try eol_module.convert(allocator, rest, eol) else rest;
+        try updated_bytes.appendSlice(allocator, converted);
+        return if (retagged or converted.ptr != rest.ptr) .updated else .untouched;
     };
+    if (!retagged) try updated_bytes.appendSlice(allocator, begin_text);
     std.log.info("Reindenting: {s}[{d}]", .{ fc.name, begin_line_number });
     try updated_bytes.appendSlice(allocator, fc.eol.bytes());
     try updated_bytes.appendSlice(allocator, try eol_module.convert(allocator, body, fc.eol));
@@ -806,7 +809,9 @@ fn migrateSlice(
     return .updated;
 }
 
-fn tagArguments(match: Match, line: []const u8) std.mem.SplitIterator(u8, .scalar) {
+const TagArguments = std.mem.TokenIterator(u8, .any);
+
+fn tagPayload(match: Match, line: []const u8) []const u8 {
     var line_remainder = line[match.prefix.len..];
     switch (match.comment) {
         .line => {},
@@ -821,10 +826,10 @@ fn tagArguments(match: Match, line: []const u8) std.mem.SplitIterator(u8, .scala
             }
         },
     }
-    return std.mem.splitScalar(u8, std.mem.trimEnd(u8, line_remainder, line_whitespace), ' ');
+    return std.mem.trimEnd(u8, line_remainder, line_whitespace);
 }
 
-fn parseAction(command: []const u8, args: *std.mem.SplitIterator(u8, .scalar), action: *Action) bool {
+fn parseAction(command: []const u8, args: *TagArguments, action: *Action) bool {
     if (std.mem.eql(u8, command, "begin")) {
         if (action.* != .check_freeze) {
             action.* = .track;
@@ -867,7 +872,7 @@ fn parseTag(fc: *FileContext, match: Match, current_line: []const u8) ?SliceTag 
     var base_indent: Indent = fc.settings.base_indent;
     var new_indent: Indent = fc.settings.new_indent;
 
-    var line_args = tagArguments(match, current_line);
+    var line_args = std.mem.tokenizeAny(u8, tagPayload(match, current_line), line_whitespace);
     var url_with_line_numbers: []const u8 = undefined;
     var has_command: bool = false;
     var has_url: bool = false;
@@ -1032,7 +1037,7 @@ fn updateSlice(
 
     // A migration needs the base a slice was copied from and nothing newer,
     // so it reaches frozen slices too. Only slices that have a body qualify.
-    const migrates = ctx.migrate and indent.enabled and ref.len == 40 and
+    const migrates = ctx.migrate and (indent.enabled or ctx.force_eol != null) and ref.len == 40 and
         (action == .track or action == .check_freeze);
     if (!platform_enabled or (!migrates and (action == .check_freeze or ctx.migrate))) {
         return skipSliceUntouched(
@@ -1044,6 +1049,10 @@ fn updateSlice(
             current_line,
             indent,
         );
+    }
+
+    if (migrates and !indent.enabled) {
+        return migrateSlice(allocator, fc, updated_bytes, lines, match, current_line, tag.indent, indent, null, ctx.force_eol);
     }
 
     const fragment_index = std.mem.indexOfScalar(u8, path_with_query_and_fragment, '#');
@@ -1095,15 +1104,20 @@ fn updateSlice(
         base_sha,
         path,
     ) catch |err| switch (err) {
-        FetchError.HttpError => return skipSliceAfterFetchError(
-            allocator,
-            fc,
-            action,
-            updated_bytes,
-            lines,
-            current_line,
-            indent,
-        ),
+        FetchError.HttpError => {
+            // A migration goes on to the slices it can reach. The count keeps
+            // it from being recorded as complete.
+            if (migrates) ctx.unmigrated.* += 1;
+            return skipSliceAfterFetchError(
+                allocator,
+                fc,
+                action,
+                updated_bytes,
+                lines,
+                current_line,
+                indent,
+            );
+        },
         else => return err,
     };
     // Slice contents are canonicalized to LF so diffing and merging never see
@@ -1118,7 +1132,7 @@ fn updateSlice(
     indent_module.detectInFile(indentContext(fc), &detected_source_indent, base_data, base_bytes);
 
     const own_style: ?Indent = if (needsOwnStyle(indent, fc.outside_indent))
-        try ownStyle(allocator, fc, lines.*, current_line, action, indent, base_bytes, detected_source_indent)
+        try ownStyle(allocator, fc, lines.*, current_line, action, tag.indent, base_bytes, detected_source_indent)
     else
         null;
     const base_destination = destinationIndent(indent, fc.outside_indent, own_style orelse detected_source_indent);
@@ -1135,10 +1149,11 @@ fn updateSlice(
     const base: FormattedBase = .{
         .bytes = base_bytes,
         .source = detected_source_indent,
+        .previous_setting = tag.indent.setting,
         .destination = base_destination,
         .indented = base_indented,
     };
-    if (migrates) return migrateSlice(allocator, fc, updated_bytes, lines, match, current_line, tag.indent, indent, base);
+    if (migrates) return migrateSlice(allocator, fc, updated_bytes, lines, match, current_line, tag.indent, indent, base, ctx.force_eol);
 
     const new_sha = if (action == .get_freeze)
         base_sha
@@ -1608,7 +1623,7 @@ const IndentCommand = struct {
 /// A setting is one of `auto`, `ours`, `theirs`, `tabs`, `tabs N` and `N`
 /// (that many spaces; `spaces` and `spaces N` say the same at length). The
 /// first three name no style, so they cannot stand beside one.
-fn parseIndentCommand(fc: *const FileContext, args: *std.mem.SplitIterator(u8, .scalar)) IndentCommand {
+fn parseIndentCommand(fc: *const FileContext, args: *TagArguments) IndentCommand {
     if (args.peek() == null) {
         std.debug.panic(
             "{s}[{d}]: Expected argument (e.g. 'off', 'tabs', '4', 'ours', 'theirs') after 'indent' command\n",
@@ -1635,6 +1650,10 @@ fn parseIndentCommand(fc: *const FileContext, args: *std.mem.SplitIterator(u8, .
             width = std.fmt.parseUnsigned(usize, peek, 10) catch break;
         }
         _ = args.next();
+    }
+
+    if (width == 0) {
+        std.debug.panic("{s}[{d}]: An indent width must be at least 1\n", .{ fc.name, fc.line_number });
     }
 
     const states_style = char != null or width != null;
@@ -1666,7 +1685,7 @@ fn policyWord(word: []const u8) ?IndentSetting {
 /// before it, such as a directive's earlier in the file.
 fn handleIndentCommand(
     fc: *const FileContext,
-    args: *std.mem.SplitIterator(u8, .scalar),
+    args: *TagArguments,
     indent: *Indent,
 ) void {
     const command = parseIndentCommand(fc, args);
@@ -1678,7 +1697,7 @@ fn handleIndentCommand(
 /// a source is in and so takes a style only.
 fn handleSourceIndentCommand(
     fc: *const FileContext,
-    args: *std.mem.SplitIterator(u8, .scalar),
+    args: *TagArguments,
     style: *Indent,
 ) void {
     const command = parseIndentCommand(fc, args);
@@ -1772,8 +1791,7 @@ fn appendStyle(
 fn tagContentsWithIndent(
     allocator: std.mem.Allocator,
     fc: *const FileContext,
-    match: Match,
-    line: []const u8,
+    payload: []const u8,
     indent: Indent,
 ) ![]const u8 {
     var setting: std.ArrayList([]const u8) = .empty;
@@ -1782,9 +1800,8 @@ fn tagContentsWithIndent(
     var url: []const u8 = "";
     var commands: std.ArrayList([]const u8) = .empty;
     var states_source_indent = false;
-    var args = tagArguments(match, line);
+    var args = std.mem.tokenizeAny(u8, payload, line_whitespace);
     while (args.next()) |arg| {
-        if (arg.len == 0) continue;
         if (url.len == 0) {
             url = arg;
         } else if (std.mem.eql(u8, arg, "indent") or std.mem.eql(u8, arg, "our-indent")) {
@@ -1853,7 +1870,7 @@ test "an indent command states one setting: a policy, or a style where a number 
         errdefer std.debug.print("case: {s}\n", .{case.words});
         const file_level: Indent = .{ .setting = case.file_level };
         var indent = file_level;
-        var args = std.mem.splitScalar(u8, case.words, ' ');
+        var args = std.mem.tokenizeAny(u8, case.words, line_whitespace);
         handleIndentCommand(&fc, &args, &indent);
         try std.testing.expectEqual(case.setting, indent.setting);
 
@@ -1865,14 +1882,14 @@ test "an indent command states one setting: a policy, or a style where a number 
         // What is written reads back as the same setting.
         if (written.len == 0) continue;
         var reread = file_level;
-        var written_args = std.mem.splitScalar(u8, written, ' ');
+        var written_args = std.mem.tokenizeAny(u8, written, line_whitespace);
         handleIndentCommand(&fc, &written_args, &reread);
         try std.testing.expectEqual(case.setting, reread.setting);
     }
 
     // `their-indent` and `base-indent` read the same style words.
     var source_style: Indent = .{ .char = ' ', .width = 2 };
-    var source_args = std.mem.splitScalar(u8, "tabs begin", ' ');
+    var source_args = std.mem.tokenizeAny(u8, "tabs begin", line_whitespace);
     handleSourceIndentCommand(&fc, &source_args, &source_style);
     try std.testing.expectEqual(@as(?u8, '\t'), source_style.char);
     try std.testing.expectEqual(@as(?usize, null), source_style.width);
@@ -2168,8 +2185,8 @@ fn skipToEndLine(
         if (maybe_match) |match| {
             if (!std.mem.eql(u8, match.indent, indent.start_chars)) continue;
 
-            var args = tagArguments(match, line);
-            const first = args.first();
+            var args = std.mem.tokenizeAny(u8, tagPayload(match, line), line_whitespace);
+            const first = args.next() orelse continue;
             if (std.mem.eql(u8, first, "end")) {
                 if (nesting == 0) break line;
                 nesting -= 1;
@@ -2275,15 +2292,16 @@ fn ownStyle(
     defer fc.line_number = line_number;
     const current_slice = try eol_module.canonicalize(allocator, readLocalSlice(fc, &ahead, current_line, indent).body);
 
-    const as_source = destinationIndent(indent, fc.outside_indent, source);
+    const as_source = destinationIndent(withIndentSetting(indent, .ours), fc.outside_indent, source);
     var unreported_suspicious: std.ArrayList(usize) = .empty;
     const base: FormattedBase = .{
         .bytes = base_bytes,
         .source = source,
+        .previous_setting = indent.setting,
         .destination = as_source,
         .indented = try matchIndent(allocator, fc, base_bytes, as_source, source, &unreported_suspicious),
     };
-    return (try closestFormat(allocator, fc, current_slice, base)).destination;
+    return (try detectLocalFormat(allocator, fc, current_slice, base)).destination;
 }
 
 /// A source revision as it is written into the destination under the
@@ -2292,6 +2310,7 @@ const FormattedBase = struct {
     /// The slice's text in the source.
     bytes: []const u8,
     source: Indent,
+    previous_setting: IndentSetting,
     destination: Indent,
     indented: []const u8,
 };
@@ -2306,26 +2325,9 @@ const LocalFormat = struct {
 /// The local copy is normally the base as we would format it today plus local
 /// edits, but it may be in another style: the rules may have changed since it
 /// was written, and a body can be reformatted by hand or by a formatter.
-/// Inspect the body only to tell local edits from formatting. Its style never
-/// participates in choosing the destination.
+/// Use the body as evidence for how the base was formatted. The `ours` policy
+/// also uses this result to choose the destination.
 fn detectLocalFormat(
-    allocator: std.mem.Allocator,
-    fc: *const FileContext,
-    current_slice: []const u8,
-    base: FormattedBase,
-) !LocalFormat {
-    if (!base.destination.enabled) return .{ .destination = base.destination, .base = base.indented };
-
-    // An unedited copy needs no knowledge of the rules that formatted it.
-    if (try isRestyleOf(allocator, current_slice, base.indented)) {
-        return .{ .destination = base.destination, .base = current_slice };
-    }
-    return closestFormat(allocator, fc, current_slice, base);
-}
-
-/// The format, out of the base's own and every plausible other, in which the
-/// base is closest to the local copy.
-fn closestFormat(
     allocator: std.mem.Allocator,
     fc: *const FileContext,
     current_slice: []const u8,
@@ -2333,34 +2335,59 @@ fn closestFormat(
 ) !LocalFormat {
     var local: LocalFormat = .{ .destination = base.destination, .base = base.indented };
 
-    // A candidate style is only a guess, and converting local text out of a
-    // style it is not in corrupts it. So a candidate is accepted only when the
-    // base formatted that way shares more lines with the local copy than the
-    // base in the format it was given in. The style observed in the body
-    // cannot be the only candidate: a copy with few indented lines, or with
-    // edits at odd depths, does not show the style it is in.
-    var local_context = indentContext(fc);
-    local_context.previous_style = base.destination;
-    var observed = Indent{};
+    if (!base.destination.enabled or std.mem.eql(u8, current_slice, base.indented)) return local;
+
+    // Moving a tag can leave the entire body at its former column. Accept
+    // that explanation only when it reproduces the local text exactly.
+    if (sameIgnoringIndent(current_slice, base.indented)) {
+        var positioned = base.destination;
+        positioned.start_width = null;
+        indent_module.detect(indentContext(fc), &positioned, current_slice);
+        if (!std.mem.eql(u8, positioned.start_chars, base.destination.start_chars)) {
+            var suspicious: std.ArrayList(usize) = .empty;
+            const at_position = try matchIndent(allocator, fc, base.bytes, positioned, base.source, &suspicious);
+            if (std.mem.eql(u8, current_slice, at_position)) return .{ .destination = positioned, .base = at_position };
+        }
+    }
+
+    // One moved statement can look like a change of style in a short slice.
+    // Compare formats of the pinned source against the surviving local lines
+    // before using any candidate to convert local edits.
+    const local_context = indentContext(fc);
     var unreported_suspicious: std.ArrayList(usize) = .empty;
     const at_root = destinationIndent(.{}, .{}, base.destination);
     const relative = try matchIndent(allocator, fc, current_slice, at_root, base.destination, &unreported_suspicious);
-    indent_module.detect(local_context, &observed, relative);
+    var observed = indent_module.detectConclusiveStyleOfText(local_context, relative);
+    if (observed.char == '\t') observed.width = base.destination.width;
     // A formatter or an earlier version of copyv will nearly always have used
-    // tabs or a common width. An unusual one is still found where the body or
-    // the source shows it.
+    // tabs or a common width. Include styles from the source, the body and
+    // the previous tag so a short slice can still have an unusual width.
     const common_space_widths = indent_module.common_space_widths;
-    var candidates: [3 + common_space_widths.len]Indent = undefined;
+    var candidates: [4 + common_space_widths.len]Indent = undefined;
     candidates[0] = observed;
     candidates[1] = .{ .char = base.source.char, .width = base.source.width };
     candidates[2] = .{ .char = '\t', .width = base.source.width };
-    for (common_space_widths, candidates[3..]) |width, *candidate| candidate.* = .{ .char = ' ', .width = width };
-    var most_shared = try sharedLineCount(allocator, current_slice, base.indented);
+    candidates[3] = destinationIndent(.{ .setting = base.previous_setting }, fc.outside_indent, base.source);
+    for (common_space_widths, candidates[4..]) |width, *candidate| candidate.* = .{ .char = ' ', .width = width };
+    var local_lines = try linesByContent(allocator, current_slice);
+    defer local_lines.deinit(allocator);
+    // When the body already shows the requested style, one statement moved to
+    // a different depth is insufficient evidence to reindent every local edit.
+    const current_score = try sharedLineCount(allocator, local_lines, base.indented);
+    var most_shared = current_score + @intFromBool(sameStyle(observed, base.destination));
+    const own_steps = indentStepCount(current_slice, indentStepSizes(base.indented));
     for (candidates, 0..) |style, i| {
-        if (sameStyle(style, base.destination) or containsStyle(candidates[0..i], style)) continue;
+        if (style.char == null or sameStyle(style, base.destination) or containsStyle(candidates[0..i], style)) continue;
         const candidate = destinationIndent(.{ .start_chars = base.destination.start_chars }, .{}, style);
         const candidate_base = try matchIndent(allocator, fc, base.bytes, candidate, base.source, &unreported_suspicious);
-        const shared = try sharedLineCount(allocator, current_slice, candidate_base);
+        if (std.mem.eql(u8, current_slice, candidate_base)) return .{ .destination = candidate, .base = candidate_base };
+        // A local edit can move lines to where another width would have put
+        // them: a block wrapped in a new condition sits where twice the width
+        // would, and one taken out of a condition where half would. Such lines
+        // are shared with that candidate, but the body still steps in the way
+        // the style it is really in does.
+        if (indentStepCount(current_slice, indentStepSizes(candidate_base)) <= own_steps) continue;
+        const shared = try sharedLineCount(allocator, local_lines, candidate_base);
         if (shared > most_shared) {
             most_shared = shared;
             local = .{ .destination = candidate, .base = candidate_base };
@@ -2375,6 +2402,7 @@ fn closestFormat(
 fn reindentLocal(
     allocator: std.mem.Allocator,
     fc: *const FileContext,
+    begin_line_number: usize,
     current_slice: []const u8,
     base: FormattedBase,
 ) !?[]const u8 {
@@ -2390,7 +2418,7 @@ fn reindentLocal(
     if (!sameIgnoringIndent(reindented, current_slice)) {
         std.log.warn("{s}[{d}]: Leaving indentation untouched: reindenting would change more than leading whitespace", .{
             fc.name,
-            fc.line_number,
+            begin_line_number,
         });
         return null;
     }
@@ -2456,37 +2484,6 @@ fn sameIgnoringIndent(a: []const u8, b: []const u8) bool {
     return b_lines.next() == null;
 }
 
-/// Whether `local` is `formatted_base` with nothing changed but indentation,
-/// and that changed consistently: each indentation in one corresponds to
-/// exactly one in the other.
-///
-/// That correspondence is what reformatting produces, under whatever rules.
-/// A hand edit that moves a line to another depth, which changes meaning in a
-/// language like Python, breaks it and so still counts as a local edit.
-fn isRestyleOf(allocator: std.mem.Allocator, local: []const u8, formatted_base: []const u8) !bool {
-    if (!sameIgnoringIndent(local, formatted_base)) return false;
-    var local_by_base: std.StringHashMapUnmanaged([]const u8) = .empty;
-    defer local_by_base.deinit(allocator);
-    var base_by_local: std.StringHashMapUnmanaged([]const u8) = .empty;
-    defer base_by_local.deinit(allocator);
-    var local_lines = std.mem.splitScalar(u8, local, '\n');
-    var base_lines = std.mem.splitScalar(u8, formatted_base, '\n');
-    while (local_lines.next()) |local_line| {
-        const base_line = base_lines.next().?;
-        const content = withoutIndent(local_line);
-        if (content.len == 0) continue;
-        const local_indent = local_line[0 .. local_line.len - content.len];
-        const base_indent = base_line[0 .. base_line.len - content.len];
-        const forward = try local_by_base.getOrPut(allocator, base_indent);
-        if (!forward.found_existing) forward.value_ptr.* = local_indent;
-        const backward = try base_by_local.getOrPut(allocator, local_indent);
-        if (!backward.found_existing) backward.value_ptr.* = base_indent;
-        if (!std.mem.eql(u8, forward.value_ptr.*, local_indent) or
-            !std.mem.eql(u8, backward.value_ptr.*, base_indent)) return false;
-    }
-    return true;
-}
-
 fn sameStyle(a: Indent, b: Indent) bool {
     return a.char == b.char and a.width == b.width;
 }
@@ -2498,17 +2495,84 @@ fn containsStyle(styles: []const Indent, style: Indent) bool {
     return false;
 }
 
-/// Counts the lines of `local` that appear verbatim, indentation included, in
-/// `formatted_base`.
-fn sharedLineCount(allocator: std.mem.Allocator, local: []const u8, formatted_base: []const u8) !usize {
-    var base_lines: std.StringHashMapUnmanaged(void) = .empty;
-    defer base_lines.deinit(allocator);
-    var lines = std.mem.splitScalar(u8, formatted_base, '\n');
-    while (lines.next()) |line| try base_lines.put(allocator, line, {});
+const LinesByContent = std.StringHashMapUnmanaged(?[]const u8);
+
+/// Lines that occur at several depths, such as closing braces, cannot tell
+/// which occurrence in the base corresponds to one in the local copy.
+fn linesByContent(allocator: std.mem.Allocator, bytes: []const u8) !LinesByContent {
+    var by_content: LinesByContent = .empty;
+    errdefer by_content.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const content = withoutIndent(line);
+        if (content.len == 0) continue;
+        const entry = try by_content.getOrPut(allocator, content);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = line;
+        } else if (entry.value_ptr.*) |known| {
+            if (!std.mem.eql(u8, known, line)) entry.value_ptr.* = null;
+        }
+    }
+    return by_content;
+}
+
+fn sharedLineCount(allocator: std.mem.Allocator, local: LinesByContent, formatted_base: []const u8) !usize {
+    var base = try linesByContent(allocator, formatted_base);
+    defer base.deinit(allocator);
     var shared: usize = 0;
-    lines = std.mem.splitScalar(u8, local, '\n');
-    while (lines.next()) |line| shared += @intFromBool(base_lines.contains(line));
+    var it = base.iterator();
+    while (it.next()) |entry| {
+        const base_line = entry.value_ptr.* orelse continue;
+        const local_line = (local.get(entry.key_ptr.*) orelse null) orelse continue;
+        shared += @intFromBool(std.mem.eql(u8, local_line, base_line));
+    }
     return shared;
+}
+
+/// The steps by which a text indents: for each line indented further than the
+/// line before it, the number of characters further.
+const IndentSteps = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+    previous: ?usize = null,
+
+    fn init(bytes: []const u8) IndentSteps {
+        return .{ .lines = std.mem.splitScalar(u8, bytes, '\n') };
+    }
+
+    fn next(self: *IndentSteps) ?usize {
+        while (self.lines.next()) |line| {
+            const content = withoutIndent(line);
+            if (content.len == 0) continue;
+            const indent = line.len - content.len;
+            defer self.previous = indent;
+            const previous = self.previous orelse continue;
+            if (indent > previous) return indent - previous;
+        }
+        return null;
+    }
+};
+
+const IndentStepSizes = std.bit_set.IntegerBitSet(64);
+
+/// The sizes of the steps `bytes` indents by. Four spaces a level gives
+/// steps of four, and tabs give steps of one.
+fn indentStepSizes(bytes: []const u8) IndentStepSizes {
+    var sizes = IndentStepSizes.initEmpty();
+    var steps = IndentSteps.init(bytes);
+    while (steps.next()) |step| {
+        if (step < IndentStepSizes.bit_length) sizes.set(step);
+    }
+    return sizes;
+}
+
+/// How many of the steps `bytes` indents by are of one of `sizes`.
+fn indentStepCount(bytes: []const u8, sizes: IndentStepSizes) usize {
+    var count: usize = 0;
+    var steps = IndentSteps.init(bytes);
+    while (steps.next()) |step| {
+        count += @intFromBool(step < IndentStepSizes.bit_length and sizes.isSet(step));
+    }
+    return count;
 }
 
 fn indentContext(fc: *const FileContext) indent_module.Context {
@@ -2582,6 +2646,7 @@ test "get and track follow each source's style and merge local edits across an u
     defer sha_cache.deinit();
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
+    var unmigrated: usize = 0;
     const ctx = GlobalContext{
         .arena = &arena,
         .io = io,
@@ -2591,6 +2656,7 @@ test "get and track follow each source's style and merge local edits across an u
         .platform_filter = .{},
         .use_gitignore = false,
         .update_mode = .all,
+        .unmigrated = &unmigrated,
     };
 
     const head = ShaCacheKey{ .platform = .github, .repo = "example/repo", .ref = "HEAD" };
@@ -2721,16 +2787,6 @@ test "a reindent takes the lines a slice shares with its base from the base" {
     );
 }
 
-test "a restyle is the same content with a one-to-one change of indentation" {
-    const allocator = std.testing.allocator;
-    const base = "def f():\n    if x:\n        a()\n    b()\n";
-    try std.testing.expect(try isRestyleOf(allocator, "def f():\n  if x:\n    a()\n  b()\n", base));
-    try std.testing.expect(try isRestyleOf(allocator, "def f():\n\tif x:\n\t\ta()\n\tb()\n", base));
-    // Moving a line to another depth is an edit, though only whitespace differs.
-    try std.testing.expect(!try isRestyleOf(allocator, "def f():\n    if x:\n        a()\n        b()\n", base));
-    try std.testing.expect(!try isRestyleOf(allocator, "def f():\n  if x:\n    a()\n  c()\n", base));
-}
-
 test "a migration brings slices up to date, and an update merges into a copy in another style" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2741,6 +2797,7 @@ test "a migration brings slices up to date, and an update merges into a copy in 
     defer sha_cache.deinit();
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
+    var unmigrated: usize = 0;
     var ctx = GlobalContext{
         .arena = &arena,
         .io = io,
@@ -2750,6 +2807,7 @@ test "a migration brings slices up to date, and an update merges into a copy in 
         .platform_filter = .{},
         .use_gitignore = false,
         .update_mode = .all,
+        .unmigrated = &unmigrated,
     };
 
     const head = ShaCacheKey{ .platform = .github, .repo = "example/repo", .ref = "HEAD" };
@@ -2763,10 +2821,12 @@ test "a migration brings slices up to date, and an update merges into a copy in 
     // The file shows its four-space style, though its first function alone
     // would not.
     const small = "function g() {\n    one();\n    two();\n}\n" ++ ("function h() {\n    if (a) {\n        b();\n    }\n}\n" ** 3);
+    const pair = "function f() {\n    a();\n    b();\n    c();\n}\n\nfunction g() {\n    tail();\n}\n";
+    const pair_changed = "function f() {\n    a();\n    b();\n    c();\n}\n\nfunction g() {\n    end();\n}\n";
     inline for (
-        .{ "f.js/", "f.js/", "f.js/", "g.js/" },
-        .{ pinned_sha, changed_sha, unchanged_sha, pinned_sha },
-        .{ source, changed, source, small },
+        .{ "f.js/", "f.js/", "f.js/", "g.js/", "pair.js/", "pair.js/" },
+        .{ pinned_sha, changed_sha, unchanged_sha, pinned_sha, pinned_sha, changed_sha },
+        .{ source, changed, source, small, pair, pair_changed },
     ) |file, sha, data| {
         try tmp.dir.createDirPath(io, cache ++ file ++ sha[0..1]);
         try tmp.dir.writeFile(io, .{ .sub_path = cache ++ file ++ sha[0..1] ++ "/" ++ sha[1..], .data = data });
@@ -2787,6 +2847,8 @@ test "a migration brings slices up to date, and an update merges into a copy in 
     const stale_file = frozen_tag ++ stale ++ end ++ tracked_tag ++ stale_edited ++ end;
     const reindented_file = frozen_tag ++ source ++ end ++ tracked_tag ++ edited ++ end;
     const small_tag = "// copyv: " ++ url ++ pinned_sha ++ "/g.js#L1-L4 begin\n";
+    const wrapped = "function f() {\n    if (x) {\n        a();\n        b();\n        c();\n    }\n}\n\nfunction g() {\n    tail();\n}\n";
+    const wrapped_merged = "function f() {\n    if (x) {\n        a();\n        b();\n        c();\n    }\n}\n\nfunction g() {\n    end();\n}\n";
 
     const Case = struct {
         migrate: bool = false,
@@ -2819,6 +2881,13 @@ test "a migration brings slices up to date, and an update merges into a copy in 
         .{
             .head = unchanged_sha,
             .expected = frozen_tag ++ stale ++ end ++ tracked_tag_unchanged ++ stale_edited ++ end,
+        },
+        // Lines wrapped in a new block sit where twice the width would have
+        // put them. That is a local edit to merge, not a copy in that style.
+        .{
+            .head = changed_sha,
+            .file = "// copyv: " ++ url ++ pinned_sha ++ "/pair.js begin\n" ++ wrapped ++ end,
+            .expected = "// copyv: " ++ url ++ changed_sha ++ "/pair.js begin\n" ++ wrapped_merged ++ end,
         },
         // An edited copy too small to show its own style is still recognized,
         // because the common styles are tried whatever the body looks like.
@@ -2859,6 +2928,7 @@ test "an indent policy chooses between the file's style, the slice's own and the
     defer sha_cache.deinit();
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
+    var unmigrated: usize = 0;
     var ctx = GlobalContext{
         .arena = &arena,
         .io = io,
@@ -2868,6 +2938,7 @@ test "an indent policy chooses between the file's style, the slice's own and the
         .platform_filter = .{},
         .use_gitignore = false,
         .update_mode = .all,
+        .unmigrated = &unmigrated,
     };
 
     const head = ShaCacheKey{ .platform = .github, .repo = "example/repo", .ref = "HEAD" };
@@ -3010,6 +3081,117 @@ test "an indent policy chooses between the file's style, the slice's own and the
     }
 }
 
+test "migration preserves local edits and the bytes surrounding a tag" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var sha_cache = ShaCache.init(std.testing.allocator);
+    defer sha_cache.deinit();
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var unmigrated: usize = 0;
+    var ctx = GlobalContext{
+        .arena = &arena,
+        .io = io,
+        .environ = &env,
+        .cache_dir = tmp.dir,
+        .sha_cache = &sha_cache,
+        .platform_filter = .{},
+        .use_gitignore = false,
+        .update_mode = .all,
+        .unmigrated = &unmigrated,
+        .migrate = true,
+    };
+
+    const sha = "1" ** 40;
+    const github = "https://github.com/org/repo/blob/" ++ sha ++ "/src";
+    const codeberg = "https://codeberg.org/org/repo/src/commit/" ++ sha ++ "/src#L1-L4";
+    const gitlab = "https://gitlab.com/org/repo/-/blob/" ++ sha ++ "/src#L1-1";
+    const pinned = "// copyv: " ++ github ++ " indent 4 base-indent 4 begin\n";
+    const edited = "function f() {\n    if (ready) {\n        if (a) {\n            one(local);\n        }\n" ++
+        "        if (b) {\n            two(local);\n        }\n        if (c) {\n            three(local);\n        }\n    }\n}\n";
+    const yaml = "# copyv: " ++ github ++ " begin\nmessage: |\n  header\n        body\n  footer\n# copyv: end\n";
+    const python = "# copyv: " ++ github ++ " begin\ndef f():\n    if x:\n        a()\n        b()\n# copyv: end\n";
+    const wrapped = "# copyv: " ++ github ++ " begin\ndef f():\n    if cond:\n        a()\n        b()\n        c()\n        d()\n# copyv: end\n";
+    const unwrapped = "# copyv: " ++ github ++ " begin\ndef f():\n    a()\n    b()\n    c()\n# copyv: end\n";
+    const json_tag = "{\n  \"$copyv\":   \"" ++ gitlab;
+    const json_tail = "  \" ,\n  \"value\": 1\n  ,\"$$copyv\": \"end\"\n}";
+    const no_indent = "// copyv: " ++ github ++ " indent off freeze";
+    const Case = struct {
+        file: []const u8,
+        source: []const u8,
+        before: []const u8,
+        after: []const u8,
+        reindent: ?IndentSetting = null,
+        force_eol: ?Eol = null,
+    };
+    const cases = [_]Case{
+        .{ .file = "dst.yaml", .source = "message: |\n  header\n      body\n  footer\n", .before = yaml, .after = yaml },
+        .{ .file = "dst.py", .source = "def f():\n    if x:\n        a()\n    b()\n", .before = python, .after = python },
+        // Lines wrapped in a new block, or taken out of one, sit where another
+        // width would have put them. The slice is still in its own style.
+        .{ .file = "dst.py", .source = "def f():\n    a()\n    b()\n    c()\n    d()\n", .before = wrapped, .after = wrapped },
+        .{ .file = "dst.py", .source = "def f():\n    if x:\n        a()\n        b()\n        c()\n", .before = unwrapped, .after = unwrapped },
+        .{
+            .file = "dst.c",
+            .source = "f();\n",
+            .before = "  // copyv: " ++ github ++ " begin\nf();\n  // copyv: end",
+            .after = "  // copyv: " ++ github ++ " begin\n  f();\n  // copyv: end",
+        },
+        .{
+            .file = "dst.js",
+            .source = "function f() {\n    old();\n    if (a) {\n        one();\n    }\n}\n",
+            .before = pinned ++ edited ++ "// copyv: end\n",
+            .after = pinned ++ edited ++ "// copyv: end\n",
+        },
+        .{
+            .file = "dst.c",
+            .source = "f() {\n  one();\n  two();\n}\n",
+            .before = "/* copyv: " ++ codeberg ++ " indent   3 freeze */ // local note\r\nf() {\r\n   one();\r\n   two(local);\r\n}\r\n/* copyv: end */",
+            .after = "/* copyv: " ++ codeberg ++ " indent 4 freeze */ // local note\r\nf() {\r\n    one();\r\n    two(local);\r\n}\r\n/* copyv: end */",
+            .reindent = .{ .spaces = 4 },
+        },
+        .{
+            .file = "dst.json",
+            .source = "  \"value\": 1\n",
+            .before = json_tag ++ " begin" ++ json_tail,
+            .after = json_tag ++ " indent theirs begin" ++ json_tail,
+            .reindent = .theirs,
+        },
+        .{
+            .file = "dst.c",
+            .source = "",
+            .before = "header\r\n" ++ no_indent ++ "\r\n// copyv: end\r\nfooter\r\n",
+            .after = "header\r\n" ++ no_indent ++ "\n// copyv: end\nfooter\r\n",
+            .force_eol = .lf,
+        },
+        .{
+            .file = "dst.js",
+            .source = "f();\n",
+            .before = "// copyv: " ++ github ++ " begin\nf();\n// copyv: end",
+            .after = "// copyv: " ++ github ++ " indent 2 begin\r\nf();\r\n// copyv: end",
+            .reindent = .{ .spaces = 2 },
+            .force_eol = .crlf,
+        },
+    };
+    const dir = "files/org/repo/src/1";
+    try tmp.dir.createDirPath(io, dir);
+    for (cases) |case| {
+        ctx.reindent = case.reindent;
+        ctx.force_eol = case.force_eol;
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/" ++ sha[1..], .data = case.source });
+        try tmp.dir.writeFile(io, .{ .sub_path = case.file, .data = case.before });
+        for (0..2) |_| {
+            try updateFile(ctx, tmp.dir, case.file);
+            const result = try tmp.dir.readFileAlloc(io, case.file, std.testing.allocator, .limited(4096));
+            defer std.testing.allocator.free(result);
+            try std.testing.expectEqualStrings(case.after, result);
+        }
+    }
+}
+
 test {
     _ = indent_module;
     _ = eol_module;
@@ -3023,20 +3205,24 @@ test {
 /// older version is brought up to date only when its source next changes, and
 /// a frozen one never is.
 const migration_version = 1;
-const migration_version_file = "version";
+const migration_version_file = ".copyv-version";
 
-/// The version the repository's slices were last migrated to. Zero when the
-/// cache has no record, as for caches written before the version existed.
-fn cachedMigrationVersion(io: std.Io, allocator: std.mem.Allocator, cache_dir: std.Io.Dir) usize {
-    const bytes = cache_dir.readFileAlloc(io, migration_version_file, allocator, .limited(64)) catch return 0;
+/// The version the repository's slices were last migrated to. It is recorded
+/// in a file at the repository's root, outside the cache, so that it can be
+/// committed and every checkout agrees on it. Null when there is no record.
+fn recordedMigrationVersion(io: std.Io, allocator: std.mem.Allocator, repo_root: std.Io.Dir) ?usize {
+    const bytes = repo_root.readFileAlloc(io, migration_version_file, allocator, .limited(64)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return 0,
+    };
     defer allocator.free(bytes);
     return std.fmt.parseUnsigned(usize, std.mem.trim(u8, bytes, &std.ascii.whitespace), 10) catch 0;
 }
 
-fn writeMigrationVersion(io: std.Io, cache_dir: std.Io.Dir) !void {
+fn writeMigrationVersion(io: std.Io, repo_root: std.Io.Dir) !void {
     var buffer: [20]u8 = undefined;
     const version = std.fmt.bufPrint(&buffer, "{d}\n", .{migration_version}) catch unreachable;
-    try cache_dir.writeFile(io, .{ .sub_path = migration_version_file, .data = version });
+    try repo_root.writeFile(io, .{ .sub_path = migration_version_file, .data = version });
 }
 
 const indent_setting_values = "auto, ours, theirs, tabs or a number of spaces";
@@ -3281,10 +3467,25 @@ pub fn main(init: std.process.Init) !void {
     };
     const cache_dir = try repo_root.openDir(io, cache_dir_name, .{});
 
-    // A checkout with no cache has no record either way, and is taken to be up
-    // to date rather than made to migrate slices that may well be current.
-    if (cache_is_new) try writeMigrationVersion(io, cache_dir);
-    const needs_migration = cachedMigrationVersion(io, gpa, cache_dir) < migration_version;
+    const recorded_version: usize = recordedMigrationVersion(io, gpa, repo_root) orelse unrecorded: {
+        // With no record and no cache either, this is taken to be the first
+        // use of copyv here, with nothing to migrate. A cache without a
+        // record was left by a version from before the record existed.
+        if (!cache_is_new or migrate) break :unrecorded 0;
+        try writeMigrationVersion(io, repo_root);
+        break :unrecorded migration_version;
+    };
+    // What a newer version writes is unknown here, and writing slices the old
+    // way beside it would leave them behind a record that says they are
+    // current. No option overrides this, a migration included.
+    if (recorded_version > migration_version) {
+        fatal(
+            "This repository's slices were last written by a newer version of copyv " ++
+                "({s} says {d}, and this copyv is at {d}). Upgrade copyv to use it here.",
+            .{ migration_version_file, recorded_version, migration_version },
+        );
+    }
+    const needs_migration = recorded_version < migration_version;
     if (needs_migration and !migrate and !skip_migrate) {
         fatal(
             "This repository's slices were last written by an older version of copyv.\n" ++
@@ -3298,6 +3499,7 @@ pub fn main(init: std.process.Init) !void {
 
     var sha_cache = ShaCache.init(std.heap.page_allocator);
     defer sha_cache.deinit();
+    var unmigrated: usize = 0;
 
     const ctx = GlobalContext{
         .arena = arena,
@@ -3314,6 +3516,7 @@ pub fn main(init: std.process.Init) !void {
         .migrate = migrate or reindent != null,
         .reindent = reindent,
         .new_slice_indent = new_slice_indent,
+        .unmigrated = &unmigrated,
     };
 
     for (paths.items) |path| {
@@ -3324,7 +3527,15 @@ pub fn main(init: std.process.Init) !void {
         try recursivelyUpdate(ctx, cwd, path, stat.kind);
     }
 
+    if (unmigrated > 0) {
+        fatal(
+            "Left {d} slice(s) untouched because their pinned source could not be fetched (see the " ++
+                "warnings above). Restore access to those sources and rerun.{s}",
+            .{ unmigrated, if (migrate) " Until then the migration is not recorded." else "" },
+        );
+    }
+
     // Whatever paths were given, a migration marks the repository up to date:
     // the user decides which directories hold slices worth visiting.
-    if (migrate and needs_migration) try writeMigrationVersion(io, cache_dir);
+    if (migrate and needs_migration) try writeMigrationVersion(io, repo_root);
 }

@@ -18,7 +18,7 @@ Right now, use `zig build run -- .` and check the diff of changes in `examples` 
 
 `migration_version` in `src/main.zig` identifies what `copyv --migrate` brings a repository's slices up to. So far that is the rules that decide how a slice is indented in its destination: style detection, the choice of destination style, and the reindenting itself, across `src/indent.zig` and `src/main.zig`. Bump it in the same change as any edit that could write an existing slice differently, whether its indentation or its tags. Nothing checks this for you, and a missed bump is silent: `copyv --migrate` is never asked for, so slices written by the old version are brought up to date one at a time, mixed into whichever update next changes them, and frozen slices never are.
 
-After a bump, `copyv` refuses to run in a repository until `copyv --migrate <path>...` has brought its slices up to date. Do that for `examples` (`zig build run -- --migrate examples`) and include the resulting diff in the change.
+After a bump, `copyv` refuses to run in a repository until `copyv --migrate <path>...` has brought its slices up to date. The version a repository is at is recorded in `.copyv-version` at its root, which is committed. A `copyv` older than that version refuses to run there at all. Do that for `examples` (`zig build run -- --migrate examples`) and include the resulting diff in the change.
 
 ## Code
 

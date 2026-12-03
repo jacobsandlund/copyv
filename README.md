@@ -74,7 +74,16 @@ When a new version of copyv changes how slices are written, it asks you to run
 ones included, up to date. It works from the version each slice was copied
 from and never moves a slice to a newer one, so the result can be committed on
 its own. Add `--reindent=<style>` to choose how the slices are indented as
-they are migrated.
+they are migrated. A successful migration records the upgrade for the repository,
+so include all the paths and platforms you want migrated. A slice whose pinned
+source cannot be fetched is left as it is and reported, and the migration is
+not recorded: restore access to the source and rerun.
+
+The record is `.copyv-version`, a file at the root of the repository. Commit
+it, so that every checkout agrees on which version its slices were written by.
+An older copyv refuses to run where the file names a newer version: upgrade it
+rather than mix the two. The downloaded sources in `.copyv-cache/` are only a
+cache, and belong in `.gitignore`.
 
 Later, when the upstream config improves, run `copyv .` to update every tagged
 slice under the current directory:
