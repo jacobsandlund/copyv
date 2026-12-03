@@ -2,8 +2,45 @@ const std = @import("std");
 
 pub const DebugIndent = enum { off, basic, verbose };
 pub const FileTypeIndentDefault = struct { width: u8, char: u8 };
+/// What an `indent` command says: where a slice's style comes from, or the
+/// style itself. One vocabulary, so that a command is exactly one of these.
+pub const Setting = union(enum) {
+    /// The destination file's style where the file shows one, and otherwise
+    /// the source's.
+    auto,
+    /// The destination's style: the file's where it shows one, and otherwise
+    /// the one the slice is already in.
+    ours,
+    /// The source's style, whatever the destination file looks like.
+    theirs,
+    /// Tabs, with their width where one is stated. A width left out is
+    /// chosen as under `auto`.
+    tabs: ?usize,
+    /// Spaces, likewise.
+    spaces: ?usize,
+
+    pub fn char(self: Setting) ?u8 {
+        return switch (self) {
+            .tabs => '\t',
+            .spaces => ' ',
+            .auto, .ours, .theirs => null,
+        };
+    }
+
+    pub fn width(self: Setting) ?usize {
+        return switch (self) {
+            .tabs, .spaces => |stated| stated,
+            .auto, .ours, .theirs => null,
+        };
+    }
+};
+
 pub const Indent = struct {
     enabled: bool = true,
+    /// What the slice's tag and the file's directives ask for. `char` and
+    /// `width` are a style itself: one detected, or the one chosen for a
+    /// slice.
+    setting: Setting = .auto,
     start_chars: []const u8 = "",
     start_width: ?usize = null,
     width: ?usize = null,
@@ -11,6 +48,7 @@ pub const Indent = struct {
 };
 pub const Context = struct {
     file_type: FileTypeIndentDefault,
+    previous_style: ?Indent = null,
     debug: DebugIndent = .off,
     name: []const u8 = "",
     line_number: usize = 0,
@@ -22,6 +60,14 @@ const max_lines_to_check = 1000;
 const indent_char_count_min = 4;
 const max_indent_width = 16;
 const minimum_detected_shift_count = 3;
+
+/// The space widths nearly all code is indented with. Any other width has to
+/// show more evidence before it is believed.
+pub const common_space_widths = [_]usize{ 2, 4, 8 };
+
+fn isCommonSpaceWidth(width: usize) bool {
+    return std.mem.indexOfScalar(usize, &common_space_widths, width) != null;
+}
 const line_whitespace = " \t\r";
 
 pub fn getIndentStart(whitespace: []const u8, width: usize) usize {
@@ -41,19 +87,42 @@ pub fn detect(context: Context, indent: *Indent, bytes: []const u8) void {
 pub fn detectInFile(context: Context, indent: *Indent, file: []const u8, slice: []const u8) void {
     const offset = slice.ptr - file.ptr;
     std.debug.assert(offset + slice.len <= file.len);
-    if (indent.char == null) detectChar(context, indent, file, offset);
+    detectStyle(context, indent, WrappingLines.init(file, if (offset == file.len) 0 else offset));
     if (indent.start_width == null) detectStart(context, indent, slice);
-    if (indent.width == null) detectWidth(context, indent, file, offset);
+}
+
+pub fn detectStyle(context: Context, indent: *Indent, lines: anytype) void {
+    if (indent.char == null) _ = detectChar(context, indent, lines);
+    if (indent.width == null) _ = detectWidth(context, indent, lines);
+}
+
+/// Detects the style `lines` are written in, returning only what their own
+/// evidence establishes and never a previous style or file type default.
+///
+/// Spaces count as a style only together with a width: space-led lines without
+/// a repeated shift are alignment or comment continuations, not indentation. A
+/// tab's width cannot be observed, so tabs are returned without one.
+pub fn detectConclusiveStyle(context: Context, lines: anytype) Indent {
+    var indent = Indent{};
+    if (!detectChar(context, &indent, lines)) return .{};
+    if (indent.char.? == '\t') return .{ .char = '\t' };
+    if (!detectWidth(context, &indent, lines)) return .{};
+    return .{ .char = indent.char, .width = indent.width };
+}
+
+/// As `detectConclusiveStyle`, over every line of `bytes`.
+pub fn detectConclusiveStyleOfText(context: Context, bytes: []const u8) Indent {
+    return detectConclusiveStyle(context, WrappingLines.init(bytes, 0));
 }
 
 /// Yields lines of `bytes[start..]`, then wraps around to the lines of
-/// `bytes[0..start]`. `just_wrapped` is true while the first wrapped line is
+/// `bytes[0..start]`. `discontinuity` is true while the first wrapped line is
 /// current, letting scans reset any line-to-line state at the seam.
 const WrappingLines = struct {
     tail: std.mem.SplitIterator(u8, .scalar),
     head: ?std.mem.SplitIterator(u8, .scalar),
     in_head: bool = false,
-    just_wrapped: bool = false,
+    discontinuity: bool = false,
 
     fn init(bytes: []const u8, start: usize) WrappingLines {
         std.debug.assert(start == 0 or bytes[start - 1] == '\n');
@@ -64,26 +133,29 @@ const WrappingLines = struct {
     }
 
     fn next(self: *WrappingLines) ?[]const u8 {
-        self.just_wrapped = false;
+        self.discontinuity = false;
         if (!self.in_head) {
             if (self.tail.next()) |line| return line;
             self.in_head = true;
-            self.just_wrapped = true;
+            self.discontinuity = true;
         }
         if (self.head) |*head| if (head.next()) |line| return line;
         return null;
     }
 };
 
-fn detectChar(context: Context, indent: *Indent, bytes: []const u8, start: usize) void {
-    const Reason = enum { threshold, majority, file_type_default };
+/// Returns whether the character came from the lines' own evidence rather than
+/// from a fallback.
+fn detectChar(context: Context, indent: *Indent, input: anytype) bool {
+    const Reason = enum { threshold, majority, previous_revision, file_type_default };
     var reason: Reason = undefined;
     var spaces_count: usize = 0;
     var tabs_count: usize = 0;
     var i: usize = 0;
-    var lines: WrappingLines = .init(bytes, start);
+    var lines = input;
     const found: ?u8 = while (lines.next()) |line| : (i += 1) {
         if (i >= max_lines_to_check) break null;
+        if (std.mem.indexOfNone(u8, line, line_whitespace) == null) continue;
         if (std.mem.startsWith(u8, line, " ")) {
             spaces_count += 1;
             if (spaces_count >= indent_char_count_threshold) {
@@ -104,6 +176,10 @@ fn detectChar(context: Context, indent: *Indent, bytes: []const u8, start: usize
             if (tabs_count > spaces_count) break :blk '\t';
             if (spaces_count > tabs_count) break :blk ' ';
         }
+        if (context.previous_style) |previous| {
+            reason = .previous_revision;
+            break :blk previous.char.?;
+        }
         reason = .file_type_default;
         break :blk context.file_type.char;
     };
@@ -114,6 +190,7 @@ fn detectChar(context: Context, indent: *Indent, bytes: []const u8, start: usize
             i,
         });
     }
+    return reason == .threshold or reason == .majority;
 }
 
 fn detectStart(context: Context, indent: *Indent, bytes: []const u8) void {
@@ -122,7 +199,8 @@ fn detectStart(context: Context, indent: *Indent, bytes: []const u8) void {
     while (lines.next()) |line| : (i += 1) {
         if (i >= max_lines_to_check) break;
         if (std.mem.indexOfNone(u8, line, line_whitespace)) |index| {
-            indent.start_width = getIndentStart(line[0..index], context.file_type.width);
+            indent.start_chars = line[0..index];
+            indent.start_width = getIndentStart(indent.start_chars, indent.width.?);
             break;
         }
     }
@@ -134,23 +212,27 @@ fn detectStart(context: Context, indent: *Indent, bytes: []const u8) void {
     }
 }
 
-fn detectWidth(context: Context, indent: *Indent, bytes: []const u8, start: usize) void {
-    const Reason = enum { tab_file_type_default, threshold, insufficient_evidence, max_count, max_count_tie_breaker, tie_file_type_default };
+/// Returns whether the width came from the lines' own evidence rather than from
+/// a fallback.
+fn detectWidth(context: Context, indent: *Indent, input: anytype) bool {
+    const Reason = enum { tab_default, threshold, insufficient_evidence, uncommon_width, max_count, max_count_tie_breaker, tie_default };
     var reason: Reason = undefined;
     var indent_counts: [max_indent_width]usize = @splat(0);
     var deindent_counts: [max_indent_width]usize = @splat(0);
     var i: usize = 0;
+    const previous = context.previous_style orelse Indent{};
+    const fallback_width = if (previous.char == indent.char) previous.width.? else context.file_type.width;
     if (indent.char.? == '\t') {
-        indent.width = context.file_type.width;
-        reason = .tab_file_type_default;
+        indent.width = fallback_width;
+        reason = .tab_default;
     } else {
         var last_indent: ?usize = null;
         var last_content: []const u8 = "a";
         var last_line: []const u8 = "";
-        var lines: WrappingLines = .init(bytes, start);
+        var lines = input;
         const threshold_width = while (lines.next()) |line| : (i += 1) {
             if (i >= max_lines_to_check) break null;
-            if (lines.just_wrapped) last_indent = null;
+            if (lines.discontinuity) last_indent = null;
             if (std.mem.indexOfNone(u8, line, line_whitespace)) |index| {
                 if (last_indent != null and index != last_indent.?) {
                     const shift = @as(isize, @intCast(index)) - @as(isize, @intCast(last_indent.?));
@@ -194,7 +276,7 @@ fn detectWidth(context: Context, indent: *Indent, bytes: []const u8, start: usiz
             }
             if (best_count < minimum_detected_shift_count) {
                 reason = .insufficient_evidence;
-                break :blk context.file_type.width;
+                break :blk fallback_width;
             }
             if (tie) {
                 var deindent_best: usize = 0;
@@ -205,12 +287,19 @@ fn detectWidth(context: Context, indent: *Indent, bytes: []const u8, start: usiz
                         deindent_best = shift;
                     }
                 }
-                if (deindent_count >= minimum_detected_shift_count) {
+                if (deindent_count >= minimum_detected_shift_count and isCommonSpaceWidth(deindent_best)) {
                     reason = .max_count_tie_breaker;
                     break :blk deindent_best;
                 }
-                reason = .tie_file_type_default;
-                break :blk context.file_type.width;
+                reason = .tie_default;
+                break :blk fallback_width;
+            }
+            // A few shifts of an unusual size are more likely alignment or a
+            // short run of odd formatting than a real indent width, which
+            // would have reached the threshold above.
+            if (!isCommonSpaceWidth(best_shift)) {
+                reason = .uncommon_width;
+                break :blk fallback_width;
             }
             reason = .max_count;
             break :blk best_shift;
@@ -221,6 +310,7 @@ fn detectWidth(context: Context, indent: *Indent, bytes: []const u8, start: usiz
             context.name, context.line_number, indent.width.?, reason, indent_counts, deindent_counts, i,
         });
     }
+    return reason == .threshold or reason == .max_count or reason == .max_count_tie_breaker;
 }
 
 const max_easy_whitespace_len = 64 - max_indent_width;
@@ -263,7 +353,12 @@ pub fn match(
     const desired_width = desired.width.?;
     const desired_start = desired.start_width.?;
     const desired_char = desired.char.?;
-    if (current_width == desired_width and current_start == desired_start and current_char == desired_char) {
+    const same_style = current_width == desired_width and current_char == desired_char;
+    const use_prefixes = same_style and getIndentStart(current.start_chars, current_width) == current_start and
+        getIndentStart(desired.start_chars, desired_width) == desired_start;
+    if (same_style and current_start == desired_start and
+        (!use_prefixes or std.mem.eql(u8, current.start_chars, desired.start_chars)))
+    {
         return output.appendSlice(allocator, bytes);
     }
     if (context.debug != .off) {
@@ -273,16 +368,12 @@ pub fn match(
         });
     }
 
-    var desired_tabs: usize = 0;
-    var desired_spaces: usize = undefined;
-    const desired_whitespace = if (desired_char == ' ') blk: {
-        desired_spaces = desired_start;
-        break :blk try getWhitespace(allocator, ' ', desired_spaces);
-    } else blk: {
-        desired_tabs = desired_start / desired_width;
-        desired_spaces = desired_start % desired_width;
-        break :blk try getMixedWhitespace(allocator, desired_tabs, desired_spaces);
-    };
+    const desired_prefix = if (getIndentStart(desired.start_chars, desired_width) == desired_start)
+        desired.start_chars
+    else if (desired_char == ' ')
+        try getWhitespace(allocator, ' ', desired_start)
+    else
+        try getMixedWhitespace(allocator, desired_start / desired_width, desired_start % desired_width);
     const simple = current_char == desired_char and
         ((desired_char == ' ' and current_width == desired_width) or
             (desired_char == '\t' and current_start % current_width == 0 and desired_start % desired_width == 0));
@@ -313,7 +404,11 @@ pub fn match(
             std.mem.count(u8, line[0..line_start], " ");
         const use_simple = simple and (current_char != ' ' or std.mem.indexOfScalar(u8, line[0..line_start], '\t') == null);
         var output_indent: usize = line_width;
-        if (use_simple) {
+        if (use_prefixes and std.mem.startsWith(u8, line, current.start_chars)) {
+            if (line.len > 0) try output.appendSlice(allocator, desired.start_chars);
+            try output.appendSlice(allocator, line[current.start_chars.len..]);
+            output_indent = line_width - current_start + desired_start;
+        } else if (use_simple) {
             if (add > 0) {
                 if (line_start > 0 or (line.len > 0 and current_start == 0)) try output.appendSlice(allocator, add_bytes);
                 try output.appendSlice(allocator, line);
@@ -324,28 +419,30 @@ pub fn match(
                 output_indent = line_width - getIndentStart(line[0..start], current_width);
             }
         } else {
-            var whitespace = desired_whitespace;
             output_indent = desired_start;
             if (line_width > current_start) {
                 const over_start = line_width - current_start;
                 if (over_start % current_width != 0 and previous_original_indent != null) {
                     const delta = @as(isize, @intCast(line_width)) - @as(isize, @intCast(previous_original_indent.?));
                     output_indent = @intCast(@max(0, @as(isize, @intCast(previous_output_indent.?)) + delta));
-                    whitespace = if (desired_char == ' ')
-                        try getWhitespace(allocator, ' ', output_indent)
-                    else
-                        try getMixedWhitespace(allocator, output_indent / desired_width, output_indent % desired_width);
                 } else {
                     const levels = over_start / current_width;
                     const remainder = over_start % current_width;
                     output_indent = desired_start + levels * desired_width + remainder;
-                    whitespace = if (desired_char == ' ')
-                        try getWhitespace(allocator, ' ', output_indent)
-                    else
-                        try getMixedWhitespace(allocator, desired_tabs + levels, desired_spaces + remainder);
                 }
             }
-            if (line_start > 0 or (line.len > 0 and current_start == 0)) try output.appendSlice(allocator, whitespace);
+            if (line_start > 0 or (line.len > 0 and current_start == 0)) {
+                // Keep the actual tag prefix, including spaces that precede tab-indented source text.
+                const relative_width = if (output_indent >= desired_start) relative: {
+                    try output.appendSlice(allocator, desired_prefix);
+                    break :relative output_indent - desired_start;
+                } else output_indent;
+                const relative = if (desired_char == ' ')
+                    try getWhitespace(allocator, ' ', relative_width)
+                else
+                    try getMixedWhitespace(allocator, relative_width / desired_width, relative_width % desired_width);
+                try output.appendSlice(allocator, relative);
+            }
             try output.appendSlice(allocator, line[line_start..]);
         }
         if (line_start < line.len) {
@@ -556,6 +653,60 @@ test "short slice inherits width evidence from the rest of the file" {
     detectInFile(.{ .file_type = .{ .width = 2, .char = ' ' } }, &indent, file, file[offset..]);
     try std.testing.expectEqual(4, indent.width.?);
     try std.testing.expectEqual(0, indent.start_width.?);
+}
+
+test "incoming revision uses the previous style only for inconclusive evidence" {
+    const context = Context{
+        .file_type = .{ .char = ' ', .width = 4 },
+        .previous_style = .{ .char = ' ', .width = 2 },
+    };
+    var sparse = Indent{};
+    detect(context, &sparse, "call(\n             value);");
+    try std.testing.expectEqual(2, sparse.width.?);
+
+    var changed = Indent{};
+    detect(context, &changed, "root\n    nested\n" ** 6);
+    try std.testing.expectEqual(4, changed.width.?);
+
+    var tabs = Indent{};
+    detect(context, &tabs, "\troot\n\t\tnested\n" ** 4);
+    try std.testing.expectEqual('\t', tabs.char.?);
+    try std.testing.expectEqual(4, tabs.start_width.?);
+
+    const unterminated = "root\n    last";
+    var deleted = Indent{};
+    detectInFile(context, &deleted, unterminated, unterminated[unterminated.len..]);
+    try std.testing.expectEqual(0, deleted.start_width.?);
+    try std.testing.expectEqual(2, deleted.width.?);
+}
+
+test "an uncommon width needs more evidence than a common one" {
+    const context = Context{ .file_type = .{ .width = 2, .char = ' ' } };
+    const few_fours = detectConclusiveStyleOfText(context, "root\n    nested\n" ** 4);
+    try std.testing.expectEqual(@as(?usize, 4), few_fours.width);
+    const few_threes = detectConclusiveStyleOfText(context, "root\n   nested\n" ** 5);
+    try std.testing.expectEqual(@as(?usize, null), few_threes.width);
+    const many_threes = detectConclusiveStyleOfText(context, "root\n   nested\n" ** 6);
+    try std.testing.expectEqual(@as(?usize, 3), many_threes.width);
+}
+
+test "conclusive style reports only what the lines establish" {
+    const context: Context = .{ .file_type = .{ .width = 2, .char = ' ' } };
+    const spaced = detectConclusiveStyle(context, WrappingLines.init("root\n    nested\n" ** 4, 0));
+    try std.testing.expectEqual(' ', spaced.char.?);
+    try std.testing.expectEqual(4, spaced.width.?);
+
+    const tabbed = detectConclusiveStyle(context, WrappingLines.init("root\n\tnested\n" ** 4, 0));
+    try std.testing.expectEqual('\t', tabbed.char.?);
+    try std.testing.expectEqual(@as(?usize, null), tabbed.width);
+
+    // Neither a stray indented line nor a run of comment continuations shows
+    // how the file indents.
+    for ([_][]const u8{ "root\nroot\n    nested\n", "/*\n" ++ (" * text\n" ** 12) ++ " */\nroot\n" }) |bytes| {
+        const unknown = detectConclusiveStyle(context, WrappingLines.init(bytes, 0));
+        try std.testing.expectEqual(@as(?u8, null), unknown.char);
+        try std.testing.expectEqual(@as(?usize, null), unknown.width);
+    }
 }
 
 test "slice start width comes from the slice, not the file" {

@@ -47,6 +47,35 @@ keeps in sync with its source. A slice is whatever the URL selects — part of a
 function, one whole function, several of them, or the entire file when the URL
 carries no line numbers.
 
+When indentation matching is enabled, copyv converts a slice to the
+destination's style only where the lines outside its slices clearly show one:
+enough indented lines to tell tabs from spaces and, for spaces, a repeated
+indent width. Otherwise each slice keeps its own source's style, including
+later upstream reindents, rather than being converted to a guess. In both
+cases the opening tag sets where the slice starts. To choose a style explicitly,
+add e.g. `indent 4` (four spaces) or `indent tabs` after the URL, or put it on
+a separate copyv directive to apply it to subsequent slices.
+
+Two more settings choose where the style comes from instead of naming it.
+`indent theirs` always keeps the source's style. `indent ours` uses the file's
+style and, where the file shows none, leaves the slice in whatever style it is
+already in. That suits a codebase with a formatter: updates then follow what
+the formatter did instead of undoing it.
+
+`copyv --indent=<style>` applies a setting to the slices that run creates and
+writes it on their tags, where `<style>` is `auto` (the default behavior),
+`ours`, `theirs`, `tabs` or a number of spaces. A tag's own `indent` takes
+precedence. `copyv --reindent=<style> .` does the same for slices that already
+exist: it replaces whatever setting their tags carry and reindents them to
+match, without moving any slice to a newer version.
+
+When a new version of copyv changes how slices are written, it asks you to run
+`copyv --migrate .` before updating again. That brings existing slices, frozen
+ones included, up to date. It works from the version each slice was copied
+from and never moves a slice to a newer one, so the result can be committed on
+its own. Add `--reindent=<style>` to choose how the slices are indented as
+they are migrated.
+
 Later, when the upstream config improves, run `copyv .` to update every tagged
 slice under the current directory:
 
