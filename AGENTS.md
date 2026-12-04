@@ -14,11 +14,17 @@ A **slice** is the unit this tool operates on: the region of a file between a `c
 
 Right now, use `zig build run -- .` and check the diff of changes in `examples` (except for minor changes like adding new `file_type_info_map` entries).
 
-## Migration version
+## Package version and migrations
 
-`migration_version` in `src/main.zig` identifies what `copyv --migrate` brings a repository's slices up to. So far that is the rules that decide how a slice is indented in its destination: style detection, the choice of destination style, and the reindenting itself, across `src/indent.zig` and `src/main.zig`. Bump it in the same change as any edit that could write an existing slice differently, whether its indentation or its tags. Nothing checks this for you, and a missed bump is silent: `copyv --migrate` is never asked for, so slices written by the old version are brought up to date one at a time, mixed into whichever update next changes them, and frozen slices never are.
+`copyv --version` prints the package version from `build.zig.zon`. Choose the bump as follows.
 
-After a bump, `copyv` refuses to run in a repository until `copyv --migrate <path>...` has brought its slices up to date. The version a repository is at is recorded in `.copyv-version` at its root, which is committed. A `copyv` older than that version refuses to run there at all. Do that for `examples` (`zig build run -- --migrate examples`) and include the resulting diff in the change.
+- **Major** (e.g. `1.2.3` → `2.0.0`) for any change that could write an existing slice differently, even a bug fix. Bump it in the same change. This includes changes to tag output, indentation detection, destination style selection, or reindenting in `src/indent.zig` and `src/main.zig`.
+- **Minor** (e.g. `1.2.3` → `1.3.0`) for a backward-compatible feature that preserves existing slice output, such as a new informational CLI flag.
+- **Patch** (e.g. `1.2.3` → `1.2.4`) for a backward-compatible fix that preserves existing slice output, such as correcting an error message.
+
+`migration_version` in `src/main.zig` is the package's major version. Each repository records the major version its slices use in the committed `.copyv-version` at its root. After a major bump, run `zig build run -- --migrate examples` and include the resulting diff in the same change. A missed major bump leaves frozen slices on the old rules and updates other slices piecemeal as their sources change.
+
+By default, copyv requires `copyv --migrate <path>...` before updating a repository with an older record. A copyv whose major version is older than the record refuses to run there.
 
 ## Code
 

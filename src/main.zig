@@ -3195,14 +3195,16 @@ test {
     _ = eol_module;
 }
 
+const package_version = @import("build_options").version;
+
 /// Identifies what `copyv --migrate` brings a repository's slices up to: so
 /// far, the rules that decide how a slice is indented in its destination.
-/// Bump it with any change that could write an existing slice differently,
+/// Bump the package major version with any change that could write an existing slice differently,
 /// whether its indentation or its tags, so that a migration is asked for and
 /// brings every slice up to date at once. Otherwise a slice written by the
 /// older version is brought up to date only when its source next changes, and
 /// a frozen one never is.
-const migration_version = 1;
+const migration_version = (std.SemanticVersion.parse(package_version) catch unreachable).major;
 const migration_version_file = ".copyv-version";
 
 /// The version the repository's slices were last migrated to. It is recorded
@@ -3253,6 +3255,7 @@ const usage_text =
     \\
     \\Options:
     \\  -h, --help                    Print this help and exit
+    \\      --version                 Print the version number and exit
     \\      --changed                 Rewrite only slices whose source content
     \\                                changed, leaving a slice untouched when only
     \\                                its commit SHA or line numbers changed
@@ -3350,6 +3353,9 @@ pub fn main(init: std.process.Init) !void {
             options_ended = true;
         } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             printUsage(io, std.Io.File.stdout());
+            return;
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            try std.Io.File.stdout().writeStreamingAll(io, package_version ++ "\n");
             return;
         } else if (is_platform or is_no_platform) {
             const enable = is_platform;

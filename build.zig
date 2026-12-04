@@ -11,6 +11,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    exe.root_module.addOptions("build_options", options);
 
     b.installArtifact(exe);
 

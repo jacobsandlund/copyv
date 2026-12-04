@@ -81,8 +81,10 @@ so include all the paths and platforms you want migrated. A slice whose pinned
 source cannot be fetched is left as it is and reported, and the migration is
 not recorded: restore access to the source and rerun.
 
-The record is `.copyv-version`, a file at the root of the repository. Commit
-it, so that every checkout agrees on which version its slices were written by.
+The record is `.copyv-version`, a file at the root of the repository. It stores
+the major version of copyv that its slices were last migrated to. For example,
+`copyv --version` prints `1.0.0` for that release, and its migration records
+`1`. Commit the file so every checkout uses the same record.
 An older copyv refuses to run where the file names a newer version: upgrade it
 rather than mix the two. The downloaded sources in `.copyv-cache/` are only a
 cache, and belong in `.gitignore`.

@@ -1,6 +1,6 @@
 .{
     .name = .copyv,
-    .version = "0.0.0",
+    .version = "1.0.0",
     .fingerprint = 0x689f6333146887dc,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
