@@ -9,7 +9,6 @@ const Eol = eol_module.Eol;
 const Action = enum {
     track,
     get,
-    get_freeze,
     check_freeze,
 };
 
@@ -93,6 +92,13 @@ const GlobalContext = struct {
     verbose: bool = false,
     use_gitignore: bool,
     update_mode: UpdateMode,
+    /// Keep every existing slice at the commit its tag names and expand no
+    /// pending tag, so that a run changes only what its other options ask
+    /// for. `migrate` and `reindent` imply it.
+    pinned: bool = false,
+    /// Expand pending tags as frozen slices, each at the revision its URL
+    /// names, and leave existing slices alone.
+    freeze: bool = false,
     force_eol: ?Eol = null,
     /// Bring existing slices up to date with the current version of copyv and
     /// do nothing else: no slice is moved to a newer version. Unlike a
@@ -174,7 +180,6 @@ const Indent = indent_module.Indent;
 const IndentSetting = indent_module.Setting;
 
 const FileSettings = struct {
-    freeze: bool = false,
     current_indent: Indent = .{},
     base_indent: Indent = .{},
     new_indent: Indent = .{},
@@ -565,7 +570,7 @@ fn updateFile(
         .eol = ctx.force_eol orelse eol_module.detect(bytes),
     };
 
-    fc.outside_indent = detectOutsideIndent(fc, bytes);
+    if (!ctx.pinned or ctx.migrate or ctx.reindent != null) fc.outside_indent = detectOutsideIndent(fc, bytes);
     const migration = if (ctx.migrate) migrationStyles(fc, bytes) else null;
 
     while (lines.next()) |line| : (fc.line_number += 1) {
@@ -778,9 +783,9 @@ fn migrationStyles(fc: FileContext, bytes: []const u8) v0_indent.FileStyles {
     return v0_indent.FileStyles.init(unexpanded, bytes, indentContext(&fc).file_type);
 }
 
-/// Reindents the local body at its pinned revision and updates the tag when
-/// --reindent supplies a new setting.
-fn reindentSlice(
+/// With a source, reindent the local body at its pinned revision. Without
+/// one, only a forced line ending can change the original bytes.
+fn rewritePinnedSlice(
     allocator: std.mem.Allocator,
     migration: ?*const v0_indent.FileStyles,
     fc: *FileContext,
@@ -852,30 +857,39 @@ fn tagPayload(match: Match, line: []const u8) []const u8 {
     return std.mem.trimEnd(u8, line_remainder, line_whitespace);
 }
 
-fn parseAction(command: []const u8, args: *TagArguments, action: *Action) bool {
-    if (std.mem.eql(u8, command, "begin")) {
-        if (action.* != .check_freeze) {
-            action.* = .track;
-        }
-    } else if (std.mem.eql(u8, command, "freeze")) {
-        action.* = .check_freeze;
-    } else if (std.mem.startsWith(u8, command, "gf")) { // get freeze
-        action.* = .get_freeze;
-    } else if (std.mem.startsWith(u8, command, "g")) { // get
-        if (args.peek()) |peek| {
-            if (std.mem.startsWith(u8, peek, "f")) { // freeze
-                action.* = .get_freeze;
-
-                // Consume peeked arg
-                _ = args.next();
-            } else {
-                action.* = .get;
-            }
-        } else {
-            action.* = .get;
-        }
-    } else return false;
+fn parseAction(command: []const u8, action: *?Action) error{ConflictingActions}!bool {
+    const next: Action = if (std.mem.eql(u8, command, "begin"))
+        .track
+    else if (std.mem.eql(u8, command, "freeze"))
+        .check_freeze
+    else if (std.mem.startsWith(u8, "get", command))
+        .get
+    else
+        return false;
+    if (action.*) |previous| {
+        if ((previous == .get) != (next == .get)) return error.ConflictingActions;
+    }
+    if (action.* != .check_freeze) action.* = next;
     return true;
+}
+
+test "a tag is a get, a begin or a freeze, and a get is neither of the others" {
+    var action: ?Action = null;
+    try std.testing.expect(try parseAction("g", &action));
+    try std.testing.expectEqual(Action.get, action.?);
+    try std.testing.expectError(error.ConflictingActions, parseAction("freeze", &action));
+    try std.testing.expectError(error.ConflictingActions, parseAction("begin", &action));
+
+    action = null;
+    try std.testing.expect(try parseAction("freeze", &action));
+    try std.testing.expect(try parseAction("begin", &action));
+    try std.testing.expectEqual(Action.check_freeze, action.?);
+    try std.testing.expectError(error.ConflictingActions, parseAction("get", &action));
+
+    action = null;
+    try std.testing.expect(!try parseAction("gf", &action));
+    try std.testing.expect(!try parseAction("indent", &action));
+    try std.testing.expectEqual(@as(?Action, null), action);
 }
 
 const SliceTag = struct {
@@ -923,9 +937,6 @@ fn parseTag(fc: *FileContext, match: Match, current_line: []const u8) ?SliceTag 
                 &fc.settings.new_indent,
                 fc.settings.base_indent,
             );
-        } else if (std.mem.eql(u8, arg, "freeze") or std.mem.eql(u8, arg, "frozen")) {
-            has_command = true;
-            fc.settings.freeze = true;
         } else if (std.mem.startsWith(u8, arg, "https://")) {
             if (has_command) {
                 std.debug.panic(
@@ -954,11 +965,12 @@ fn parseTag(fc: *FileContext, match: Match, current_line: []const u8) ?SliceTag 
 
     if (has_command) return null;
 
-    var slice_action: Action = .get;
+    var slice_action: ?Action = null;
     var states_indent = false;
 
     while (line_args.next()) |command| {
-        if (parseAction(command, &line_args, &slice_action)) continue;
+        if (parseAction(command, &slice_action) catch
+            fatal("{s}[{d}]: A get tag cannot also be a begin or freeze tag.", .{ fc.name, fc.line_number })) continue;
         if (std.mem.eql(u8, command, "indent") or std.mem.eql(u8, command, "our-indent")) {
             states_indent = true;
             handleIndentCommand(fc, &line_args, &indent);
@@ -985,7 +997,7 @@ fn parseTag(fc: *FileContext, match: Match, current_line: []const u8) ?SliceTag 
 
     return .{
         .url = url_with_line_numbers,
-        .action = if (fc.settings.freeze) .check_freeze else slice_action,
+        .action = slice_action orelse .get,
         .indent = indent,
         .states_indent = states_indent,
         .base_indent = base_indent,
@@ -1013,8 +1025,7 @@ fn updateSlice(
     const indent = indent: {
         if (!tag.indent.enabled) break :indent tag.indent;
         if (ctx.reindent) |setting| break :indent withIndentSetting(tag.indent, setting);
-        const creates_slice = action == .get or action == .get_freeze;
-        if (creates_slice and !tag.states_indent) {
+        if (action == .get and !tag.states_indent) {
             if (ctx.new_slice_indent) |setting| break :indent withIndentSetting(tag.indent, setting);
         }
         break :indent tag.indent;
@@ -1059,12 +1070,16 @@ fn updateSlice(
         );
     }
 
-    // A migration needs the base a slice was copied from and nothing newer,
-    // so it reaches frozen slices too. Only slices that have a body qualify.
-    const pinned_only = ctx.migrate or ctx.reindent != null;
-    const reindent_slice = pinned_only and (indent.enabled or ctx.force_eol != null) and ref.len == 40 and
-        (action == .track or action == .check_freeze);
-    if (!platform_enabled or (!reindent_slice and (action == .check_freeze or pinned_only))) {
+    const format_indent = ctx.migrate or ctx.reindent != null;
+    const pinned_only = ctx.pinned or format_indent;
+    const reindent_at_pin = format_indent and indent.enabled;
+    const visit = if (pinned_only)
+        action != .get and ref.len == 40 and (reindent_at_pin or ctx.force_eol != null)
+    else if (ctx.freeze)
+        action == .get
+    else
+        action != .check_freeze;
+    if (!platform_enabled or !visit) {
         return skipSliceUntouched(
             allocator,
             fc,
@@ -1076,8 +1091,8 @@ fn updateSlice(
         );
     }
 
-    if (reindent_slice and !indent.enabled) {
-        return reindentSlice(allocator, migration, fc, updated_bytes, lines, match, current_line, tag, indent, null, ctx.force_eol);
+    if (pinned_only and !reindent_at_pin) {
+        return rewritePinnedSlice(allocator, migration, fc, updated_bytes, lines, match, current_line, tag, indent, null, ctx.force_eol);
     }
 
     const fragment_index = std.mem.findScalar(u8, path_with_query_and_fragment, '#');
@@ -1132,7 +1147,7 @@ fn updateSlice(
         FetchError.HttpError => {
             // A migration goes on to the slices it can reach. The count keeps
             // it from being recorded as complete.
-            if (reindent_slice) ctx.unmigrated.* += 1;
+            if (pinned_only) ctx.unmigrated.* += 1;
             return skipSliceAfterFetchError(
                 allocator,
                 fc,
@@ -1178,9 +1193,9 @@ fn updateSlice(
         .destination = base_destination,
         .indented = base_indented,
     };
-    if (reindent_slice) return reindentSlice(allocator, migration, fc, updated_bytes, lines, match, current_line, tag, indent, .{ .formatted = base, .file = base_data }, ctx.force_eol);
+    if (pinned_only) return rewritePinnedSlice(allocator, migration, fc, updated_bytes, lines, match, current_line, tag, indent, .{ .formatted = base, .file = base_data }, ctx.force_eol);
 
-    const new_sha = if (action == .get_freeze)
+    const new_sha = if (ctx.freeze)
         base_sha
     else
         fetchLatestCommitSha(allocator, ctx.io, ctx.environ, ctx.sha_cache, platform, repo, "HEAD") catch |err| switch (err) {
@@ -1218,7 +1233,7 @@ fn updateSlice(
         new_start = base_start;
         new_end = base_end;
         switch (action) {
-            .get, .get_freeze => {
+            .get => {
                 updated_slice = base_indented;
                 suspicious_lines = base_suspicious.items;
                 slice_changed = true;
@@ -1514,7 +1529,7 @@ fn updateSlice(
 
     // Write back bytes
 
-    const command = if (action == .get_freeze) "freeze" else "begin";
+    const command = if (ctx.freeze) "freeze" else "begin";
     var indent_setting: std.ArrayList([]const u8) = .empty;
     try appendIndentSetting(allocator, &indent_setting, indent, fc.settings.current_indent);
     const indent_differs = indent_setting.items.len > 0;
@@ -2211,8 +2226,8 @@ fn skipToEndLine(
                 if (nesting == 0) break line;
                 nesting -= 1;
             } else if (std.mem.startsWith(u8, first, "https://")) {
-                var action: Action = .get;
-                while (args.next()) |command| _ = parseAction(command, &args, &action);
+                var action: ?Action = null;
+                while (args.next()) |command| _ = parseAction(command, &action) catch false;
                 if (action == .track or action == .check_freeze) nesting += 1;
             }
         }
@@ -2303,7 +2318,7 @@ fn ownStyle(
     base_bytes: []const u8,
     source: Indent,
 ) !Indent {
-    if (action == .get or action == .get_freeze) {
+    if (action == .get) {
         const context = indentContext(fc);
         const file = indent_module.detectConclusiveStyleOfText(context, lines.buffer);
         return .{ .char = file.char orelse context.file_type.char, .width = file.width orelse context.file_type.width };
@@ -2638,7 +2653,7 @@ test "destination evidence excludes directives and complete slices, including ne
         "// copyv: " ++ url ++ " indent 4 freeze\n" ++
         repeat("\tfrozen();\n", 12) ++ "// copyv: end\n" ++
         repeat("\ttracked();\n", 12) ++ "// copyv: end\n" ++
-        "  // copyv: " ++ url ++ " get freeze\n";
+        "  // copyv: " ++ url ++ " get\n";
     const flat = "flat();\r\n \t\r\n";
     const local = repeat("root();\n    nested();\n", 6);
     try std.testing.expectEqual(@as(?usize, null), detectOutsideIndent(fc, slices ++ flat).width);
@@ -2695,13 +2710,12 @@ test "get and track follow each source's style and merge local edits across an u
     try tmp.dir.writeFile(io, .{ .sub_path = cache ++ "f.js/2/" ++ new_sha[1..], .data = incoming });
     try tmp.dir.writeFile(io, .{ .sub_path = cache ++ "g.js/1/" ++ old_sha[1..], .data = tabs });
 
-    const other_get = "const local = 0;\n  // copyv: " ++ url ++ old_sha ++ "/g.js gf\n";
     const other_frozen = "const local = 0;\n  // copyv: " ++ url ++ old_sha ++ "/g.js freeze\n" ++
         "  function g() {\n  \tg();\n  }\n  // copyv: end\n";
     inline for (.{ "", " indent 2" }) |command| {
         try sha_cache.put(head, old_sha);
         const path = "destination.js";
-        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = other_get ++ "// copyv: " ++ url ++ old_sha ++ "/f.js" ++ command ++ "\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = other_frozen ++ "// copyv: " ++ url ++ old_sha ++ "/f.js" ++ command ++ "\n" });
         try updateFile(ctx, tmp.dir, path);
 
         const old_tag = "// copyv: " ++ url ++ old_sha ++ "/f.js" ++ command ++ " begin\n";
@@ -2874,6 +2888,8 @@ test "a migration brings slices up to date, and an update merges into a copy in 
 
     const Case = struct {
         migrate: bool = false,
+        pinned: bool = false,
+        force_eol: ?Eol = null,
         head: []const u8,
         file: []const u8 = stale_file,
         expected: []const u8,
@@ -2882,10 +2898,24 @@ test "a migration brings slices up to date, and an update merges into a copy in 
     defer std.testing.allocator.free(reformatted_edited);
     const reformatted_file = try std.mem.concat(std.testing.allocator, u8, &.{ frozen_tag, source, end, tracked_tag, reformatted_edited, end });
     defer std.testing.allocator.free(reformatted_file);
+    const pending = get_line ++ "// copyv: " ++ url ++ "main/f.js get\r\n" ++
+        "// copyv: " ++ url ++ pinned_sha ++ "/f.js get\r\n";
+    const outside = "outside();\r\n" ++ pending;
+    const crlf_slices = try eol_module.convert(std.testing.allocator, stale_file, .crlf);
+    defer std.testing.allocator.free(crlf_slices);
+    const crlf_file = try std.mem.concat(std.testing.allocator, u8, &.{ crlf_slices, outside });
+    defer std.testing.allocator.free(crlf_file);
     const cases = [_]Case{
+        // A pinned run changes nothing by itself. With a forced line ending
+        // it converts existing slices, frozen ones included, and leaves the
+        // lines outside them and the pending tags as they are.
+        .{ .pinned = true, .head = changed_sha, .file = crlf_file, .expected = crlf_file },
+        .{ .pinned = true, .force_eol = .lf, .head = changed_sha, .file = crlf_file, .expected = stale_file ++ outside },
+        .{ .pinned = true, .force_eol = .crlf, .head = changed_sha, .file = stale_file ++ outside, .expected = crlf_file },
         // A reindent reaches frozen and edited slices alike, and leaves a
         // pending get and a newer upstream version alone.
         .{ .migrate = true, .head = changed_sha, .file = stale_file ++ get_line, .expected = reindented_file ++ get_line },
+        .{ .pinned = true, .migrate = true, .head = changed_sha, .file = stale_file ++ get_line, .expected = reindented_file ++ get_line },
         // An update of a copy that is not in the style its base is formatted
         // to today merges into it all the same, whether an earlier copyv or a
         // formatter put it there. The frozen slice is left for a reindent.
@@ -2927,6 +2957,8 @@ test "a migration brings slices up to date, and an update merges into a copy in 
         },
     };
     for (cases) |case| {
+        ctx.pinned = case.pinned;
+        ctx.force_eol = case.force_eol;
         ctx.migrate = case.migrate;
         try sha_cache.put(head, case.head);
         try tmp.dir.writeFile(io, .{ .sub_path = "destination.js", .data = case.file });
@@ -2988,11 +3020,14 @@ test "an indent policy chooses between the file's style, the slice's own and the
     const changed = "// copyv: https://github.com/example/repo/blob/" ++ changed_sha ++ "/f.js";
     const end = "// copyv: end\n";
     const spaces_2_directive = "// copyv: indent spaces 2\n";
+    try sha_cache.put(.{ .platform = .github, .repo = "example/repo", .ref = "release" }, pinned_sha);
 
     const Case = struct {
         migrate: bool = false,
         reindent: ?IndentSetting = null,
         new_slice_indent: ?IndentSetting = null,
+        pinned: bool = false,
+        freeze: bool = false,
         head: []const u8 = pinned_sha,
         file: []const u8,
         expected: []const u8,
@@ -3049,6 +3084,22 @@ test "an indent policy chooses between the file's style, the slice's own and the
             .file = pinned ++ " begin\n" ++ four_edited ++ end,
             .expected = pinned ++ " indent tabs begin\n" ++ tabbed_edited ++ end,
         },
+        // A reindent implies `--pinned`, so stating both is the same reindent:
+        // the slice stays behind HEAD and the pending tag stays unexpanded.
+        .{
+            .pinned = true,
+            .reindent = .{ .tabs = null },
+            .head = changed_sha,
+            .file = pinned ++ " begin\n" ++ four_edited ++ end ++ pinned ++ "\n",
+            .expected = pinned ++ " indent tabs begin\n" ++ tabbed_edited ++ end ++ pinned ++ "\n",
+        },
+        .{
+            .pinned = true,
+            .reindent = .auto,
+            .head = changed_sha,
+            .file = pinned ++ " indent ours begin\n" ++ two_edited ++ end,
+            .expected = pinned ++ " begin\n" ++ four_edited ++ end,
+        },
         // A tag restates the policy to drop a style set by a directive, and
         // keeps its commands other than `indent`.
         .{
@@ -3069,10 +3120,20 @@ test "an indent policy chooses between the file's style, the slice's own and the
             .expected = two_space_file ++ pinned ++ " indent theirs begin\n" ++ four ++ end ++
                 pinned ++ " begin\n" ++ two_edited ++ end ++ pinned ++ " indent tabs begin\n" ++ tabbed ++ end,
         },
+        // `--freeze` expands a pending tag at the revision it names, resolving
+        // a branch to its commit, and leaves an existing slice behind HEAD.
         .{
             .new_slice_indent = .theirs,
-            .file = spaces_2_directive ++ pinned ++ " gf\n",
-            .expected = spaces_2_directive ++ pinned ++ " indent theirs freeze\n" ++ four ++ end,
+            .freeze = true,
+            .head = changed_sha,
+            .file = spaces_2_directive ++ pinned ++ "\n" ++ pinned ++ " begin\n" ++ two_edited ++ end,
+            .expected = spaces_2_directive ++ pinned ++ " indent theirs freeze\n" ++ four ++ end ++ pinned ++ " begin\n" ++ two_edited ++ end,
+        },
+        .{
+            .freeze = true,
+            .head = changed_sha,
+            .file = "// copyv: https://github.com/example/repo/blob/release/f.js#L1-L2 get\n",
+            .expected = pinned ++ "#L1-L2 freeze\nfunction f() {\n    start();\n" ++ end,
         },
         // A slice created under `ours` in a file that shows no style takes
         // the style of the file's other slices, then the file type default.
@@ -3092,6 +3153,8 @@ test "an indent policy chooses between the file's style, the slice's own and the
         ctx.migrate = case.migrate;
         ctx.reindent = case.reindent;
         ctx.new_slice_indent = case.new_slice_indent;
+        ctx.pinned = case.pinned;
+        ctx.freeze = case.freeze;
         try sha_cache.put(head, case.head);
         try tmp.dir.writeFile(io, .{ .sub_path = "destination.js", .data = case.file });
         // A second run finds nothing left to do.
@@ -3352,6 +3415,12 @@ const usage_text =
     \\Options:
     \\  -h, --help                    Print this help and exit
     \\      --version                 Print the version number and exit
+    \\      --pinned                  Keep existing slices at their commits and
+    \\                                leave pending URL and get tags unexpanded, so
+    \\                                that only what other options ask for changes,
+    \\                                such as --force-lf or --reindent
+    \\      --freeze                  Expand pending URLs at the revisions they name
+    \\                                as frozen slices. Skip existing slices
     \\      --changed                 Rewrite only slices whose source content
     \\                                changed, leaving a slice untouched when only
     \\                                its commit SHA or line numbers changed
@@ -3362,14 +3431,12 @@ const usage_text =
     \\                                them. A tag's own `indent` takes precedence
     \\      --reindent=<style>        Give every existing slice visited the indent
     \\                                setting <style>, replacing its tag's own, and
-    \\                                reindent it to match. No slice is moved to a
-    \\                                newer version. With --migrate, migrates the
-    \\                                slices to that setting
+    \\                                reindent it to match. Implies --pinned.
+    \\                                With --migrate, migrates slices to that setting
     \\      --migrate                 Only bring existing slices up to date with
-    \\                                this version of copyv, working from the
-    \\                                version each was copied from. No slice is
-    \\                                moved to a newer version. Required once after
-    \\                                an upgrade that changes how slices are written
+    \\                                this version of copyv. Implies --pinned.
+    \\                                Required once after an upgrade that changes
+    \\                                how slices are written
     \\      --skip-migrate            Update even though the slices have not been
     \\                                migrated to this version of copyv
     \\      --force-lf                Write every visited slice with LF endings
@@ -3426,6 +3493,8 @@ pub fn main(init: std.process.Init) !void {
     var verbose = false;
     var update_mode: UpdateMode = .all;
     var force_eol: ?Eol = null;
+    var pinned = false;
+    var freeze = false;
     var migrate = false;
     var skip_migrate = false;
     var reindent: ?IndentSetting = null;
@@ -3497,6 +3566,10 @@ pub fn main(init: std.process.Init) !void {
                 fatal("Unknown {s} value: {s} (expected " ++ indent_setting_values ++ ")", .{ name, value });
             };
             if (is_reindent) reindent = setting else new_slice_indent = setting;
+        } else if (std.mem.eql(u8, arg, "--freeze")) {
+            freeze = true;
+        } else if (std.mem.eql(u8, arg, "--pinned")) {
+            pinned = true;
         } else if (std.mem.eql(u8, arg, "--migrate")) {
             migrate = true;
         } else if (std.mem.eql(u8, arg, "--skip-migrate")) {
@@ -3524,8 +3597,12 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
-    if ((migrate or reindent != null) and new_slice_indent != null) {
-        fatal("--indent applies to the slices an update creates, and --migrate and --reindent create none", .{});
+    const pinned_only = pinned or migrate or reindent != null;
+    if (freeze and pinned_only) {
+        fatal("--freeze expands pending URLs and cannot be combined with --pinned, --migrate or --reindent", .{});
+    }
+    if (pinned_only and new_slice_indent != null) {
+        fatal("--indent applies to the slices an update creates, and --pinned, --migrate and --reindent create none", .{});
     }
 
     // Find repo root by walking up parent directories looking for .git
@@ -3612,6 +3689,8 @@ pub fn main(init: std.process.Init) !void {
         .verbose = verbose,
         .use_gitignore = repo_root_found,
         .update_mode = update_mode,
+        .pinned = pinned,
+        .freeze = freeze,
         .force_eol = force_eol,
         .migrate = migrate,
         .reindent = reindent,

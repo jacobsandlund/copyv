@@ -21,4 +21,4 @@ int clamp(int value, int low, int high) {
   return value;
 }
 
-// copyv: https://github.com/attractivechaos/klib/blob/97a0fcb790b43b9e5da8994f4671021fec036f19/kbarena.c#L62-L84 indent theirs gf
+// copyv: https://github.com/attractivechaos/klib/blob/97a0fcb790b43b9e5da8994f4671021fec036f19/kbarena.c#L62-L84 indent theirs

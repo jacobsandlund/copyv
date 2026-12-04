@@ -124,7 +124,27 @@ write every visited slice with that ending. These cannot be combined with
 `--changed` or `--changed-or-moved`, since those modes leave unchanged slices
 untouched and would skip rewriting stale line endings.
 
-This merges in all the changes up to the latest, including [commit `286628d`](https://github.com/nvim-telescope/telescope.nvim/commit/286628d9f2056cc71d3f3871b5ca4f3209de0dbf) which adds a missing `<leader>`, and updates the SHA:
+Use `copyv --pinned --force-lf red.reds` to convert just the line endings of
+existing slices, including frozen slices and their tags. This works offline
+and preserves indentation and local edits. `--pinned` alone leaves the file
+as it is. Pending URL and `get` tags stay unexpanded even when the URL
+names a commit SHA. Both `--migrate` and `--reindent` imply `--pinned`.
+
+A frozen slice has `freeze` in place of `begin` on its opening tag, and a
+regular update leaves it as it is. To freeze a slice that already exists,
+change the `begin` on its tag to `freeze`, and change it back to resume
+updates.
+
+Use `copyv --freeze <path>...` to expand pending URLs into frozen slices.
+A commit URL uses that exact commit and line range. A branch URL resolves to
+the branch's current commit. Existing slices keep their contents and tags.
+To mix frozen and tracked slices in one file, add the URLs you want frozen,
+run `copyv --freeze`, then add the other URLs and run copyv normally.
+
+For pending tags that say `gf` or `get freeze`, remove that command and run
+`copyv --freeze`.
+
+In the Neovim example, a regular update merges in the latest changes, including [commit `286628d`](https://github.com/nvim-telescope/telescope.nvim/commit/286628d9f2056cc71d3f3871b5ca4f3209de0dbf) which adds a missing `<leader>`, and updates the SHA:
 
 ```diff
 --- copyv: https://github.com/nvim-telescope/telescope.nvim/blob/63e279049652b514b7c3cbe5f6b248db53d77516/README.md?plain=1#L138-L142 begin

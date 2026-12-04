@@ -14,6 +14,8 @@ A **slice** is the unit this tool operates on: the region of a file between a `c
 
 Right now, use `zig build run -- .` and check the diff of changes in `examples` (except for minor changes like adding new `file_type_info_map` entries).
 
+`examples/freeze_pending.zig` exercises `--freeze`. Run `zig build run -- --freeze examples/freeze_pending.zig` before the full run, which would otherwise expand it as a tracked slice.
+
 ## Package version and migrations
 
 `copyv --version` prints the package version from `build.zig.zon`. Choose the bump as follows.
