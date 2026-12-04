@@ -55,7 +55,8 @@ pub const Context = struct {
     line_number: usize = 0,
 };
 
-const shift_count_threshold = 6;
+const common_width_threshold = 6;
+const uncommon_width_threshold = 32;
 const indent_char_count_threshold = 10;
 const max_lines_to_check = 1000;
 const indent_char_count_min = 4;
@@ -119,13 +120,13 @@ pub fn detectConclusiveStyleOfText(context: Context, bytes: []const u8) Indent {
 /// Yields lines of `bytes[start..]`, then wraps around to the lines of
 /// `bytes[0..start]`. `discontinuity` is true while the first wrapped line is
 /// current, letting scans reset any line-to-line state at the seam.
-const WrappingLines = struct {
+pub const WrappingLines = struct {
     tail: std.mem.SplitIterator(u8, .scalar),
     head: ?std.mem.SplitIterator(u8, .scalar),
     in_head: bool = false,
     discontinuity: bool = false,
 
-    fn init(bytes: []const u8, start: usize) WrappingLines {
+    pub fn init(bytes: []const u8, start: usize) WrappingLines {
         std.debug.assert(start == 0 or bytes[start - 1] == '\n');
         return .{
             .tail = std.mem.splitScalar(u8, bytes[start..], '\n'),
@@ -133,7 +134,7 @@ const WrappingLines = struct {
         };
     }
 
-    fn next(self: *WrappingLines) ?[]const u8 {
+    pub fn next(self: *WrappingLines) ?[]const u8 {
         self.discontinuity = false;
         if (!self.in_head) {
             if (self.tail.next()) |line| return line;
@@ -216,7 +217,7 @@ fn detectStart(context: Context, indent: *Indent, bytes: []const u8) void {
 /// Returns whether the width came from the lines' own evidence rather than from
 /// a fallback.
 fn detectWidth(context: Context, indent: *Indent, input: anytype) bool {
-    const Reason = enum { tab_default, threshold, insufficient_evidence, uncommon_width, max_count, max_count_tie_breaker, tie_default };
+    const Reason = enum { tab_default, threshold, insufficient_evidence, max_count, max_count_tie_breaker, tie_default };
     var reason: Reason = undefined;
     var indent_counts: [max_indent_width]usize = @splat(0);
     var deindent_counts: [max_indent_width]usize = @splat(0);
@@ -251,7 +252,8 @@ fn detectWidth(context: Context, indent: *Indent, input: anytype) bool {
                                     context.name, context.line_number, if (shift > 0) "+" else "-", magnitude, line,
                                 });
                             }
-                            if (indent_counts[magnitude] >= shift_count_threshold) {
+                            const threshold: usize = if (isCommonSpaceWidth(magnitude)) common_width_threshold else uncommon_width_threshold;
+                            if (indent_counts[magnitude] >= threshold) {
                                 reason = .threshold;
                                 break magnitude;
                             }
@@ -267,7 +269,10 @@ fn detectWidth(context: Context, indent: *Indent, input: anytype) bool {
             var best_shift: usize = context.file_type.width;
             var best_count: usize = 0;
             var tie = false;
-            for (indent_counts, 0..) |count, shift| {
+            // Uncommon shifts below their threshold are often alignment.
+            // They provide no evidence for or against a common indent width.
+            for (common_space_widths) |shift| {
+                const count = indent_counts[shift];
                 if (count == best_count and count > 0) tie = true;
                 if (count > best_count) {
                     best_count = count;
@@ -282,24 +287,19 @@ fn detectWidth(context: Context, indent: *Indent, input: anytype) bool {
             if (tie) {
                 var deindent_best: usize = 0;
                 var deindent_count: usize = 0;
-                for (deindent_counts, 0..) |count, shift| {
+                for (common_space_widths) |shift| {
+                    if (indent_counts[shift] != best_count) continue;
+                    const count = deindent_counts[shift];
                     if (count > deindent_count) {
                         deindent_count = count;
                         deindent_best = shift;
                     }
                 }
-                if (deindent_count >= minimum_detected_shift_count and isCommonSpaceWidth(deindent_best)) {
+                if (deindent_count >= minimum_detected_shift_count) {
                     reason = .max_count_tie_breaker;
                     break :blk deindent_best;
                 }
                 reason = .tie_default;
-                break :blk fallback_width;
-            }
-            // A few shifts of an unusual size are more likely alignment or a
-            // short run of odd formatting than a real indent width, which
-            // would have reached the threshold above.
-            if (!isCommonSpaceWidth(best_shift)) {
-                reason = .uncommon_width;
                 break :blk fallback_width;
             }
             reason = .max_count;
@@ -608,8 +608,8 @@ test "char threshold beats later majority" {
 
 test "width threshold wins over file type default" {
     var indent: Indent = .{};
-    detect(.{ .file_type = .{ .width = 4, .char = ' ' } }, &indent, repeat("r\n   a\n", 6));
-    try std.testing.expectEqual(3, indent.width.?);
+    detect(.{ .file_type = .{ .width = 4, .char = ' ' } }, &indent, repeat("r\n  a\n", 6) ++ repeat("r\n    b\n", 12));
+    try std.testing.expectEqual(2, indent.width.?);
 }
 
 test "width tie uses deindents only with repeated evidence" {
@@ -628,7 +628,7 @@ test "width tie uses deindents only with repeated evidence" {
 
 test "detection stops at max_lines_to_check" {
     var indent: Indent = .{};
-    detect(.{ .file_type = .{ .width = 4, .char = ' ' } }, &indent, repeat("x\n", max_lines_to_check) ++ repeat("r\n   a\n", 6));
+    detect(.{ .file_type = .{ .width = 4, .char = ' ' } }, &indent, repeat("x\n", max_lines_to_check) ++ repeat("r\n  a\n", 6));
     try std.testing.expectEqual(' ', indent.char.?);
     try std.testing.expectEqual(4, indent.width.?);
 }
@@ -683,12 +683,18 @@ test "incoming revision uses the previous style only for inconclusive evidence" 
 
 test "an uncommon width needs more evidence than a common one" {
     const context = Context{ .file_type = .{ .width = 2, .char = ' ' } };
-    const few_fours = detectConclusiveStyleOfText(context, repeat("root\n    nested\n", 4));
-    try std.testing.expectEqual(@as(?usize, 4), few_fours.width);
-    const few_threes = detectConclusiveStyleOfText(context, repeat("root\n   nested\n", 5));
-    try std.testing.expectEqual(@as(?usize, null), few_threes.width);
-    const many_threes = detectConclusiveStyleOfText(context, repeat("root\n   nested\n", 6));
-    try std.testing.expectEqual(@as(?usize, 3), many_threes.width);
+    inline for (.{ 3, 6, 15 }) |width| {
+        const pair = "root\n" ++ repeat(" ", width) ++ "nested\n";
+        const below_threshold = repeat(pair, 31);
+        try std.testing.expectEqual(@as(?usize, null), detectConclusiveStyleOfText(context, below_threshold).width);
+        try std.testing.expectEqual(@as(?usize, width), detectConclusiveStyleOfText(context, below_threshold ++ pair).width);
+
+        // A longer run of alignment near the slice precedes real nesting.
+        // Exercise both the decision at end of input and the early exit.
+        for ([_][]const u8{ below_threshold ++ repeat("root\n    nested\n", 3), below_threshold ++ repeat("root\n    nested\n", 6) }) |mixed| {
+            try std.testing.expectEqual(@as(?usize, 4), detectConclusiveStyleOfText(context, mixed).width);
+        }
+    }
 }
 
 test "conclusive style reports only what the lines establish" {
@@ -720,7 +726,7 @@ test "slice start width comes from the slice, not the file" {
 }
 
 test "wrap seam between file end and file start is not counted as a shift" {
-    const head = "   a\nr\n   a\nr\n   a\nr\n";
+    const head = "    a\nr\n    a\nr\n    a\nr\n";
     const file = head ++ "x\ny\n";
     var indent: Indent = .{};
     detectInFile(.{ .file_type = .{ .width = 2, .char = ' ' } }, &indent, file, file[head.len..]);

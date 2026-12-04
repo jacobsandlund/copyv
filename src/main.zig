@@ -1,6 +1,7 @@
 const std = @import("std");
 const repeat = @import("testing.zig").repeat;
 const indent_module = @import("indent.zig");
+const v0_indent = @import("legacy/v0_indent.zig");
 const eol_module = @import("eol.zig");
 
 const Eol = eol_module.Eol;
@@ -93,9 +94,7 @@ const GlobalContext = struct {
     use_gitignore: bool,
     update_mode: UpdateMode,
     force_eol: ?Eol = null,
-    /// Bring existing slices up to date with the current version of copyv and
-    /// do nothing else: no slice is moved to a newer version. Set for a
-    /// reindent as well, which works on existing slices in the same way.
+    /// Explicit --migrate enables recognition of historical slice bodies.
     migrate: bool = false,
     /// The indent setting to give every existing slice visited, in place of
     /// whatever its tag says.
@@ -564,6 +563,7 @@ fn updateFile(
     };
 
     fc.outside_indent = detectOutsideIndent(fc, bytes);
+    const migration = if (ctx.migrate) migrationStyles(fc, bytes) else null;
 
     while (lines.next()) |line| : (fc.line_number += 1) {
         if (mightMatchTag(line)) {
@@ -573,6 +573,7 @@ fn updateFile(
             switch (try updateSlice(
                 allocator,
                 ctx,
+                if (migration) |*styles| styles else null,
                 &fc,
                 &updated_bytes,
                 &lines,
@@ -764,28 +765,46 @@ fn readLocalSlice(
     };
 }
 
-/// Writes back a slice brought up to date: its indentation follows the
-/// current rules and its tag states `indent`. Its content, and the version it
-/// was copied from, stay as they are.
-fn migrateSlice(
+fn migrationStyles(fc: FileContext, bytes: []const u8) v0_indent.FileStyles {
+    // A v0 get could see just the directives or an already populated file.
+    const unexpanded = OutsideLines{
+        .fc = fc,
+        .lines = std.mem.splitScalar(u8, bytes, '\n'),
+        .include_tags_and_blanks = true,
+    };
+    return v0_indent.FileStyles.init(unexpanded, bytes, indentContext(&fc).file_type);
+}
+
+/// Reindents the local body at its pinned revision and updates the tag when
+/// --reindent supplies a new setting.
+fn reindentSlice(
     allocator: std.mem.Allocator,
+    migration: ?*const v0_indent.FileStyles,
     fc: *FileContext,
     updated_bytes: *std.ArrayList(u8),
     lines: *std.mem.SplitIterator(u8, .scalar),
     match: Match,
     current_line: []const u8,
-    tag_indent: Indent,
+    tag: SliceTag,
     indent: Indent,
-    base: ?FormattedBase,
+    base: ?struct { formatted: FormattedBase, file: []const u8 },
     force_eol: ?Eol,
 ) !SliceStatus {
     const begin_line_number = fc.line_number;
     const local = readLocalSlice(fc, lines, current_line, indent);
-    const reindented = if (base) |formatted|
-        try reindentLocal(allocator, fc, begin_line_number, try eol_module.canonicalize(allocator, local.body), formatted)
-    else
-        null;
-    const retagged = !sameIndentSetting(indent, tag_indent);
+    const reindented = if (base) |pinned| blk: {
+        const current = try eol_module.canonicalize(allocator, local.body);
+        if (std.mem.eql(u8, current, pinned.formatted.indented)) break :blk null;
+        if (migration) |styles| {
+            if (styles.matchesBody(.{
+                .file = pinned.file,
+                .bytes = pinned.formatted.bytes,
+                .overrides = tag.base_indent,
+            }, current, tag.indent, fc.settings.current_indent.setting)) break :blk pinned.formatted.indented;
+        }
+        break :blk try reindentLocal(allocator, fc, begin_line_number, current, pinned.formatted);
+    } else null;
+    const retagged = !sameIndentSetting(indent, tag.indent);
     const begin_text = std.mem.trimEnd(u8, current_line, "\r");
     if (retagged) {
         const payload = tagPayload(match, begin_text);
@@ -974,6 +993,7 @@ fn parseTag(fc: *FileContext, match: Match, current_line: []const u8) ?SliceTag 
 fn updateSlice(
     allocator: std.mem.Allocator,
     ctx: GlobalContext,
+    migration: ?*const v0_indent.FileStyles,
     fc: *FileContext,
     updated_bytes: *std.ArrayList(u8),
     lines: *std.mem.SplitIterator(u8, .scalar),
@@ -1038,9 +1058,10 @@ fn updateSlice(
 
     // A migration needs the base a slice was copied from and nothing newer,
     // so it reaches frozen slices too. Only slices that have a body qualify.
-    const migrates = ctx.migrate and (indent.enabled or ctx.force_eol != null) and ref.len == 40 and
+    const pinned_only = migration != null or ctx.reindent != null;
+    const reindent_slice = pinned_only and (indent.enabled or ctx.force_eol != null) and ref.len == 40 and
         (action == .track or action == .check_freeze);
-    if (!platform_enabled or (!migrates and (action == .check_freeze or ctx.migrate))) {
+    if (!platform_enabled or (!reindent_slice and (action == .check_freeze or pinned_only))) {
         return skipSliceUntouched(
             allocator,
             fc,
@@ -1052,8 +1073,8 @@ fn updateSlice(
         );
     }
 
-    if (migrates and !indent.enabled) {
-        return migrateSlice(allocator, fc, updated_bytes, lines, match, current_line, tag.indent, indent, null, ctx.force_eol);
+    if (reindent_slice and !indent.enabled) {
+        return reindentSlice(allocator, migration, fc, updated_bytes, lines, match, current_line, tag, indent, null, ctx.force_eol);
     }
 
     const fragment_index = std.mem.findScalar(u8, path_with_query_and_fragment, '#');
@@ -1108,7 +1129,7 @@ fn updateSlice(
         FetchError.HttpError => {
             // A migration goes on to the slices it can reach. The count keeps
             // it from being recorded as complete.
-            if (migrates) ctx.unmigrated.* += 1;
+            if (reindent_slice) ctx.unmigrated.* += 1;
             return skipSliceAfterFetchError(
                 allocator,
                 fc,
@@ -1154,7 +1175,7 @@ fn updateSlice(
         .destination = base_destination,
         .indented = base_indented,
     };
-    if (migrates) return migrateSlice(allocator, fc, updated_bytes, lines, match, current_line, tag.indent, indent, base, ctx.force_eol);
+    if (reindent_slice) return reindentSlice(allocator, migration, fc, updated_bytes, lines, match, current_line, tag, indent, .{ .formatted = base, .file = base_data }, ctx.force_eol);
 
     const new_sha = if (action == .get_freeze)
         base_sha
@@ -2207,6 +2228,7 @@ const OutsideLines = struct {
     fc: FileContext,
     lines: std.mem.SplitIterator(u8, .scalar),
     discontinuity: bool = false,
+    include_tags_and_blanks: bool = false,
 
     pub fn next(self: *OutsideLines) ?[]const u8 {
         self.discontinuity = false;
@@ -2219,11 +2241,12 @@ const OutsideLines = struct {
                             _ = skipToEndLine(&self.fc, &self.lines, tag.indent);
                         }
                     }
+                    if (self.include_tags_and_blanks) return line;
                     self.discontinuity = true;
                     continue;
                 }
             }
-            if (std.mem.findNone(u8, line, line_whitespace) != null) return line;
+            if (self.include_tags_and_blanks or std.mem.findNone(u8, line, line_whitespace) != null) return line;
         }
         return null;
     }
@@ -2402,7 +2425,6 @@ fn reindentLocal(
     current_slice: []const u8,
     base: FormattedBase,
 ) !?[]const u8 {
-    if (!base.destination.enabled or std.mem.eql(u8, current_slice, base.indented)) return null;
     const local = try detectLocalFormat(allocator, fc, current_slice, base);
     if (std.mem.eql(u8, current_slice, local.base)) return base.indented;
     if (sameStyle(local.destination, base.destination)) return null;
@@ -3064,7 +3086,7 @@ test "an indent policy chooses between the file's style, the slice's own and the
     };
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
-        ctx.migrate = case.migrate or case.reindent != null;
+        ctx.migrate = case.migrate;
         ctx.reindent = case.reindent;
         ctx.new_slice_indent = case.new_slice_indent;
         try sha_cache.put(head, case.head);
@@ -3117,7 +3139,28 @@ test "migration preserves local edits and the bytes surrounding a tag" {
     const json_tag = "{\n  \"$copyv\":   \"" ++ gitlab;
     const json_tail = "  \" ,\n  \"value\": 1\n  ,\"$$copyv\": \"end\"\n}";
     const no_indent = "// copyv: " ++ github ++ " indent off freeze";
+    const short_range = "// copyv: " ++ github ++ "#L1-L4 freeze\n";
+    const table = "table = {\n    first,\n    second,\n};\n";
+    const table_file = table ++ repeat("f() {\n  body();\n}\n", 6);
+    const grammar_range = "% copyv: " ++ github ++ "#L1-L4 begin\n";
+    const aligned_tag = "! copyv: " ++ github ++ " begin\n";
+    const aligned = "root\n    nested\n         continuation\n" ++ repeat("root\n    nested\n", 6);
+    const old_aligned = "root\n  nested\n     continuation\n" ++ repeat("root\n  nested\n", 6);
+    const regex_tag = "outside\n  child\noutside\n// copyv: " ++ github ++ " begin\n";
+    const offsets = "root\n  a\nroot\n   b\n";
+    const regex = offsets ++ "regex\n      call\n             argument\n" ++ repeat("root\n      nested\n", 6);
+    const old_regex = offsets ++ "regex\n  call\n     argument\n" ++ repeat("root\n  nested\n", 6);
+    const ada_tag = "-- copyv: " ++ github ++ " begin\n";
+    const ada = repeat("root\n aligned\n", 6) ++ repeat("root\n  nested\n", 6);
+    const old_ada = repeat("root\n  aligned\n", 6) ++ repeat("root\n    nested\n", 6);
+    // Golden bodies from the slice-only (d5908489) and whole-file (078014dd) detectors.
+    const range_tag = "// copyv: " ++ github ++ "#L1-L3 indent 4 freeze\nroot\n";
+    const range_source = "root\n      call\n             argument\n" ++ repeat("r\n      a\n", 6) ++ repeat("r\n    b\n", 6);
+    const slice_only = range_tag ++ "            call\n                   argument\n// copyv: end\n";
+    const whole_file = range_tag ++ "    call\n           argument\n// copyv: end\n";
+    const fresh = range_tag ++ "      call\n             argument\n// copyv: end\n";
     const Case = struct {
+        migrate: bool = true,
         file: []const u8,
         source: []const u8,
         before: []const u8,
@@ -3126,6 +3169,55 @@ test "migration preserves local edits and the bytes surrounding a tag" {
         force_eol: ?Eol = null,
     };
     const cases = [_]Case{
+        .{ .file = "dst.c", .source = range_source, .before = slice_only, .after = fresh },
+        .{ .file = "dst.c", .source = range_source, .before = whole_file, .after = fresh, .reindent = .{ .spaces = 4 } },
+        .{ .file = "dst.c", .source = range_source, .before = whole_file, .after = whole_file, .migrate = false, .reindent = .{ .spaces = 4 } },
+        // With f476310 the range alone decided the source width. Its closing
+        // deindent settled a tie with the destination file type's default.
+        .{
+            .file = "dst.c",
+            .source = table_file,
+            .before = short_range ++ "table = {\n  first,\n  second,\n};\n// copyv: end\n",
+            .after = short_range ++ table ++ "// copyv: end\n",
+        },
+        .{
+            .file = "dst.yrl",
+            .source = "rules\n  first\n  second\nend\n" ++ repeat("rule\n               expression\n", 6),
+            .before = grammar_range ++ "rules\n    first\n    second\nend\n% copyv: end\n",
+            .after = grammar_range ++ "rules\n  first\n  second\nend\n% copyv: end\n",
+        },
+        // A nine-space continuation became two levels of two plus one.
+        // Converting that five-space line back using today's rules yields seven.
+        .{
+            .file = "dst.factor",
+            .source = aligned,
+            .before = aligned_tag ++ old_aligned ++ "! copyv: end\n",
+            .after = aligned_tag ++ aligned ++ "! copyv: end\n",
+        },
+        // The source already contains two- and three-space steps, so those
+        // steps alone cannot identify the old six-to-two conversion.
+        .{
+            .file = "dst.zig",
+            .source = regex,
+            .before = regex_tag ++ old_regex ++ "// copyv: end\n",
+            .after = regex_tag ++ regex ++ "// copyv: end\n",
+        },
+        // The populated destination shows two spaces. Its empty directives
+        // alone would give the Ada default of three for the historical copy.
+        .{
+            .file = "dst.adb",
+            .source = ada,
+            .before = ada_tag ++ old_ada ++ "-- copyv: end\n",
+            .after = ada_tag ++ ada ++ "-- copyv: end\n",
+        },
+        // A single locally positioned row prevents a historical match, even
+        // when every line has the same content as the pinned range.
+        .{
+            .file = "dst.c",
+            .source = table_file,
+            .before = short_range ++ "table = {\n  first,\n   second,\n};\n// copyv: end\n",
+            .after = short_range ++ "table = {\n  first,\n   second,\n};\n// copyv: end\n",
+        },
         .{ .file = "dst.yaml", .source = "message: |\n  header\n      body\n  footer\n", .before = yaml, .after = yaml },
         .{ .file = "dst.py", .source = "def f():\n    if x:\n        a()\n    b()\n", .before = python, .after = python },
         // Lines wrapped in a new block, or taken out of one, sit where another
@@ -3177,6 +3269,7 @@ test "migration preserves local edits and the bytes surrounding a tag" {
     const dir = "files/org/repo/src/1";
     try tmp.dir.createDirPath(io, dir);
     for (cases) |case| {
+        ctx.migrate = case.migrate;
         ctx.reindent = case.reindent;
         ctx.force_eol = case.force_eol;
         try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/" ++ sha[1..], .data = case.source });
@@ -3517,7 +3610,7 @@ pub fn main(init: std.process.Init) !void {
         .use_gitignore = repo_root_found,
         .update_mode = update_mode,
         .force_eol = force_eol,
-        .migrate = migrate or reindent != null,
+        .migrate = migrate,
         .reindent = reindent,
         .new_slice_indent = new_slice_indent,
         .unmigrated = &unmigrated,
