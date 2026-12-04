@@ -20,9 +20,9 @@ Right now, use `zig build run -- .` and check the diff of changes in `examples` 
 
 `copyv --version` prints the package version from `build.zig.zon`. Choose the bump as follows.
 
-- **Major** (e.g. `1.2.3` → `2.0.0`) for any change that could write an existing slice differently, even a bug fix. Bump it in the same change. This includes changes to tag output, indentation detection, destination style selection, or reindenting in `src/indent.zig` and `src/main.zig`.
-- **Minor** (e.g. `1.2.3` → `1.3.0`) for a backward-compatible feature that preserves existing slice output, such as a new informational CLI flag.
-- **Patch** (e.g. `1.2.3` → `1.2.4`) for a backward-compatible fix that preserves existing slice output, such as correcting an error message.
+- **Major** (e.g. `1.2.3` → `2.0.0`) when existing slices need a migration at their current pins. Hold the source revision, selected range, destination settings, and local edits fixed. If the new rules require a different stored tag or body, bump the major and make `--migrate` perform that conversion in the same change. An indentation fix can qualify because the next refresh could otherwise mix a formatting change with upstream edits, and frozen slices would keep the old format.
+- **Minor** (e.g. `1.2.3` → `1.3.0`) for a backward-compatible feature that needs no pinned migration, such as `--rerange` for explicitly resizing a slice.
+- **Patch** (e.g. `1.2.3` → `1.2.4`) for a backward-compatible fix that needs no pinned migration. For example, correcting how a range follows its opening line across two upstream revisions changes future refreshes. A previously selected range remains a valid selection at its recorded pin.
 
 `migration_version` in `src/main.zig` is the package's major version. Each repository records the major version its slices use in the committed `.copyv-version` at its root. After a major bump, run `zig build run -- --migrate examples` and include the resulting diff in the same change. A missed major bump leaves frozen slices on the old rules and updates other slices piecemeal as their sources change.
 

@@ -96,6 +96,7 @@ const GlobalContext = struct {
     /// pending tag, so that a run changes only what its other options ask
     /// for. `migrate` and `reindent` imply it.
     pinned: bool = false,
+    rerange: ?Rerange = null,
     /// Expand pending tags as frozen slices, each at the revision its URL
     /// names, and leave existing slices alone.
     freeze: bool = false,
@@ -105,9 +106,9 @@ const GlobalContext = struct {
     /// reindent, which works on existing slices in the same way, it also
     /// recognizes bodies written by historical versions of copyv.
     migrate: bool = false,
-    /// The indent setting to give every existing slice visited, in place of
-    /// whatever its tag says.
-    reindent: ?IndentSetting = null,
+    /// Reindent every existing slice visited at its pinned revision, to its
+    /// tag's setting or to one given in its place.
+    reindent: ?Reindent = null,
     /// The indent setting for slices created in this run whose tags do not
     /// state one.
     new_slice_indent: ?IndentSetting = null,
@@ -186,9 +187,11 @@ const FileSettings = struct {
 };
 
 const FileContext = struct {
+    dir: std.Io.Dir = .cwd(),
     name: []const u8,
     type_info: FileTypeInfo,
     outside_indent: Indent = .{},
+    rerange_line: ?usize = null,
     line_number: usize,
     settings: FileSettings,
     debug_indent: DebugIndent,
@@ -542,7 +545,7 @@ fn updateFile(
     }
     const ext = std.Io.Dir.path.extension(file_name);
     const file_type_info = file_type_info_map.get(ext) orelse
-        file_type_info_map.get(file_name) orelse return;
+        file_type_info_map.get(std.Io.Dir.path.basename(file_name)) orelse return if (ctx.rerange != null) error.NoMatchingSlice else {};
 
     const allocator = ctx.arena.allocator();
     defer _ = ctx.arena.reset(.{ .retain_with_limit = 1024 * 1024 });
@@ -553,13 +556,14 @@ fn updateFile(
         var file_reader = file.reader(ctx.io, &buf);
         break :blk try file_reader.interface.allocRemaining(allocator, .unlimited);
     };
-    if (!mightMatchTag(bytes)) return;
+    if (!mightMatchTag(bytes)) return if (ctx.rerange != null) error.NoMatchingSlice else {};
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     var has_update = false;
     var has_conflicts = false;
 
     var updated_bytes = try std.ArrayList(u8).initCapacity(allocator, bytes.len + 1024);
     var fc = FileContext{
+        .dir = dir,
         .name = file_name,
         .type_info = file_type_info,
         .line_number = 1,
@@ -570,7 +574,8 @@ fn updateFile(
         .eol = ctx.force_eol orelse eol_module.detect(bytes),
     };
 
-    if (!ctx.pinned or ctx.migrate or ctx.reindent != null) fc.outside_indent = detectOutsideIndent(fc, bytes);
+    if (ctx.rerange) |request| fc.rerange_line = try request.selectLine(fc, lines, ctx.platform_filter);
+    if (!ctx.pinned or ctx.migrate or ctx.reindent != null or ctx.rerange != null) fc.outside_indent = detectOutsideIndent(fc, bytes);
     const migration = if (ctx.migrate) migrationStyles(fc, bytes) else null;
 
     while (lines.next()) |line| : (fc.line_number += 1) {
@@ -606,6 +611,10 @@ fn updateFile(
         }
     }
 
+    if (ctx.rerange != null) {
+        std.debug.assert(has_update);
+        if (std.mem.eql(u8, bytes, updated_bytes.items)) return;
+    }
     if (has_update) {
         try dir.writeFile(ctx.io, .{ .sub_path = file_name, .data = updated_bytes.items });
     }
@@ -892,6 +901,14 @@ test "a tag is a get, a begin or a freeze, and a get is neither of the others" {
     try std.testing.expectEqual(@as(?Action, null), action);
 }
 
+/// What `--reindent` asks of each existing slice at its pinned revision.
+const Reindent = union(enum) {
+    /// Reindent to the setting the tag already has.
+    as_tagged,
+    /// Replace the tag's setting, then reindent to it.
+    to: IndentSetting,
+};
+
 const SliceTag = struct {
     url: []const u8,
     action: Action,
@@ -1022,46 +1039,26 @@ fn updateSlice(
         return .untouched;
     };
     const action = tag.action;
+    if (fc.rerange_line) |target_line| {
+        if (target_line != begin_line_number)
+            return skipSliceUntouched(allocator, fc, action, updated_bytes, lines, current_line, tag.indent);
+    }
     const indent = indent: {
         if (!tag.indent.enabled) break :indent tag.indent;
-        if (ctx.reindent) |setting| break :indent withIndentSetting(tag.indent, setting);
+        if (ctx.reindent) |reindent| switch (reindent) {
+            .to => |setting| break :indent withIndentSetting(tag.indent, setting),
+            .as_tagged => {},
+        };
         if (action == .get and !tag.states_indent) {
             if (ctx.new_slice_indent) |setting| break :indent withIndentSetting(tag.indent, setting);
         }
         break :indent tag.indent;
     };
     const new_indent = tag.new_indent;
-    const url_with_line_numbers = tag.url;
-    const after_protocol = url_with_line_numbers["https://".len..];
-    const host_end = std.mem.findScalar(u8, after_protocol, '/') orelse {
-        std.debug.panic("{s}[{d}]: URL must contain path after host\n", .{ fc.name, fc.line_number });
-    };
-    const host = after_protocol[0..host_end];
-    const url_path = after_protocol[host_end + 1 ..]; // strip leading '/'
-
-    const platform = Platform.parse(host) catch {
-        std.debug.panic("{s}[{d}]: Unsupported host: {s}\n", .{
-            fc.name,
-            fc.line_number,
-            host,
-        });
-    };
-
-    const marker = switch (platform) {
-        .github => "/blob/",
-        .gitlab => "/-/blob/",
-        .codeberg => "/src/",
-    };
-    const marker_index = std.mem.find(u8, url_path, marker) orelse {
-        std.debug.panic("{s}[{d}]: URL must contain {s}\n", .{ fc.name, fc.line_number, marker });
-    };
-    const repo = url_path[0..marker_index];
-    const after_marker = url_path[marker_index + marker.len ..];
-    var parts = std.mem.splitScalar(u8, after_marker, '/');
-    if (platform == .codeberg) _ = parts.next().?; // skip mode (e.g. "commit")
-    const ref = parts.next().?;
-    const path_with_query_and_fragment = parts.rest();
-
+    const source = SliceSource.parse(fc, tag.url);
+    const platform = source.platform;
+    const repo = source.repo;
+    const ref = source.ref;
     const platform_enabled = ctx.platform_filter.isEnabled(platform);
     if (platform_enabled and action == .check_freeze and ref.len != 40) {
         std.debug.panic(
@@ -1073,7 +1070,7 @@ fn updateSlice(
     const format_indent = ctx.migrate or ctx.reindent != null;
     const pinned_only = ctx.pinned or format_indent;
     const reindent_at_pin = format_indent and indent.enabled;
-    const visit = if (pinned_only)
+    const visit = if (ctx.rerange != null) true else if (pinned_only)
         action != .get and ref.len == 40 and (reindent_at_pin or ctx.force_eol != null)
     else if (ctx.freeze)
         action == .get
@@ -1091,33 +1088,15 @@ fn updateSlice(
         );
     }
 
-    if (pinned_only and !reindent_at_pin) {
+    if (ctx.rerange == null and pinned_only and !reindent_at_pin) {
         return rewritePinnedSlice(allocator, migration, fc, updated_bytes, lines, match, current_line, tag, indent, null, ctx.force_eol);
     }
 
-    const fragment_index = std.mem.findScalar(u8, path_with_query_and_fragment, '#');
-    const whole_file = fragment_index == null;
-    const path_with_query = path_with_query_and_fragment[0..(fragment_index orelse path_with_query_and_fragment.len)];
-    const path_end = std.mem.findScalar(u8, path_with_query, '?') orelse path_with_query.len;
-    const path = path_with_query[0..path_end];
-
-    var base_start: usize = undefined;
-    var base_end: usize = undefined;
-    if (!whole_file) {
-        const line_numbers_str = path_with_query_and_fragment[fragment_index.? + 1 ..];
-        var line_numbers = std.mem.splitScalar(u8, line_numbers_str, '-');
-        const base_start_str = line_numbers.first()["L".len..];
-        base_start = try std.fmt.parseUnsigned(usize, base_start_str, 10);
-        if (line_numbers.next()) |end_str| {
-            const base_end_str = switch (platform) {
-                .github, .codeberg => end_str["L".len..],
-                .gitlab => end_str,
-            };
-            base_end = try std.fmt.parseUnsigned(usize, base_end_str, 10);
-        } else {
-            base_end = base_start;
-        }
-    }
+    const range = try source.range();
+    const whole_file = range == null;
+    const base_start = if (range) |r| r.start else 0;
+    const base_end = if (range) |r| r.end else 0;
+    const path = source.path;
 
     const base_sha = if (ref.len == 40)
         ref
@@ -1145,6 +1124,7 @@ fn updateSlice(
         path,
     ) catch |err| switch (err) {
         FetchError.HttpError => {
+            if (ctx.rerange != null) return err;
             // A migration goes on to the slices it can reach. The count keeps
             // it from being recorded as complete.
             if (pinned_only) ctx.unmigrated.* += 1;
@@ -1193,6 +1173,9 @@ fn updateSlice(
         .destination = base_destination,
         .indented = base_indented,
     };
+    if (ctx.rerange) |request| {
+        return rerangeSlice(allocator, fc, updated_bytes, lines, current_line, tag, platform, base, base_data, .{ .start = base_start, .end = base_end }, request.range, own_style);
+    }
     if (pinned_only) return rewritePinnedSlice(allocator, migration, fc, updated_bytes, lines, match, current_line, tag, indent, .{ .formatted = base, .file = base_data }, ctx.force_eol);
 
     const new_sha = if (ctx.freeze)
@@ -1270,6 +1253,8 @@ fn updateSlice(
         };
 
         const new_data = try eol_module.convert(allocator, new_file.data, .lf);
+        var omitted_start: ?usize = null;
+        var matched_end: ?usize = null;
         const new_bytes = if (whole_file)
             normalizeWholeFile(new_data, match.comment)
         else new_bytes: {
@@ -1285,8 +1270,11 @@ fn updateSlice(
             const base_file_path = base_file_path_buffer[0..base_file_path_len];
             const new_file_path = new_file_path_buffer[0..new_file_path_len];
 
+            // A surviving opening or last line has to show up as context to
+            // be told apart from the additions beside it, whatever the
+            // user's diff.context says.
             const diff_result = try std.process.run(allocator, ctx.io, .{
-                .argv = &.{ "git", "diff", "--no-index", base_file_path, new_file_path },
+                .argv = &.{ "git", "diff", "--no-index", "--unified=3", base_file_path, new_file_path },
                 .stdout_limit = .limited(max_file_bytes),
                 .stderr_limit = .limited(max_file_bytes),
             });
@@ -1339,6 +1327,14 @@ fn updateSlice(
                 } else {
                     // Either it's a shared line or the last empty line of the diff
                     std.debug.assert(std.mem.startsWith(u8, diff_line, " ") or diff_lines.peek() == null);
+                    if (base_start <= base_end and std.mem.startsWith(u8, diff_line, " ")) {
+                        // Additions before a surviving opening advance only the new cursor.
+                        if (base_line == base_start) {
+                            if (new_start != 0 and new_start < new_line) omitted_start = new_start;
+                            new_start = new_line;
+                        }
+                        if (base_line == base_end) matched_end = new_line;
+                    }
                     base_line += 1;
                     new_line += 1;
                 }
@@ -1377,8 +1373,13 @@ fn updateSlice(
                     const delta = @as(isize, @intCast(new_line)) - @as(isize, @intCast(base_line));
                     new_start = @intCast(@as(isize, @intCast(base_start)) + delta);
                     new_end = @intCast(@as(isize, @intCast(base_end)) + delta);
+                } else if (new_end == 0) {
+                    // The last hunk's context stopped on the line above the
+                    // slice: the cursor reached the start, and nothing after
+                    // it in the diff reached the end.
+                    new_end = new_start + base_end - base_start;
                 } else {
-                    std.debug.assert(new_end - new_start == base_end - base_start);
+                    std.debug.assert(new_end + base_start == new_start + base_end);
                 }
             }
 
@@ -1400,6 +1401,25 @@ fn updateSlice(
             );
         }
 
+        // Lines added right beside a surviving edge could belong on either
+        // side of it. Say which way each went, and how to choose the other.
+        const taken_after: ?usize = if (matched_end) |last| if (last < new_end) last else null else null;
+        if (omitted_start != null or taken_after != null) {
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path_len = fc.dir.realPathFile(ctx.io, fc.name, &buffer) catch 0;
+            const file_path = if (path_len > 0) buffer[0..path_len] else fc.name;
+            const output_line = std.mem.count(u8, updated_bytes.items, "\n") + 1;
+            if (omitted_start) |first| {
+                std.log.info("{s}:{d}: followed the opening to L{d}. Upstream added L{d}-L{d} immediately before it. To include those lines, use --rerange {s}:{d}-{d} on this file.", .{
+                    file_path, output_line, new_start, first, new_start - 1, source.path, first, new_end,
+                });
+            }
+            if (taken_after) |last| {
+                std.log.info("{s}:{d}: included L{d}-L{d}, which upstream added immediately after the last selected line. To leave those lines out, use --rerange {s}:{d}-{d} on this file.", .{
+                    file_path, output_line, last + 1, new_end, source.path, new_start, last,
+                });
+            }
+        }
         var incoming_context = indentContext(fc);
         incoming_context.previous_style = detected_source_indent;
         var incoming = new_indent;
@@ -1557,19 +1577,17 @@ fn updateSlice(
     }
     const line_fragment = if (whole_file)
         ""
-    else switch (platform) {
-        .github, .codeberg => try allocator.print("#L{d}-L{d}", .{ new_start, new_end }),
-        .gitlab => try allocator.print("#L{d}-{d}", .{ new_start, new_end }),
-    };
+    else
+        try (SourceRange{ .start = new_start, .end = new_end }).fragment(allocator, platform);
     const begin = switch (platform) {
         .github, .codeberg => try allocator.print(
             "https://{s}/{s}/{s}/{s}/{s}{s} {s}",
             .{
-                host,
+                source.host,
                 repo,
                 if (platform == .github) "blob" else "src/commit",
                 new_sha,
-                path_with_query,
+                source.path_with_query,
                 line_fragment,
                 commands,
             },
@@ -1577,10 +1595,10 @@ fn updateSlice(
         .gitlab => try allocator.print(
             "https://{s}/{s}/-/blob/{s}/{s}{s} {s}",
             .{
-                host,
+                source.host,
                 repo,
                 new_sha,
-                path_with_query,
+                source.path_with_query,
                 line_fragment,
                 commands,
             },
@@ -1934,6 +1952,224 @@ test "an indent command states one setting: a policy, or a style where a number 
     try std.testing.expectEqualStrings("begin", source_args.next().?);
 }
 
+const SliceSource = struct {
+    host: []const u8,
+    platform: Platform,
+    repo: []const u8,
+    ref: []const u8,
+    path_with_query: []const u8,
+    path: []const u8,
+    fragment: ?[]const u8,
+
+    fn parse(fc: *const FileContext, url: []const u8) SliceSource {
+        const after_protocol = url["https://".len..];
+        const host_end = std.mem.findScalar(u8, after_protocol, '/') orelse {
+            std.debug.panic("{s}[{d}]: URL must contain path after host\n", .{ fc.name, fc.line_number });
+        };
+        const host = after_protocol[0..host_end];
+        const url_path = after_protocol[host_end + 1 ..]; // strip leading '/'
+
+        const platform = Platform.parse(host) catch {
+            std.debug.panic("{s}[{d}]: Unsupported host: {s}\n", .{
+                fc.name,
+                fc.line_number,
+                host,
+            });
+        };
+
+        const marker = switch (platform) {
+            .github => "/blob/",
+            .gitlab => "/-/blob/",
+            .codeberg => "/src/",
+        };
+        const marker_index = std.mem.find(u8, url_path, marker) orelse {
+            std.debug.panic("{s}[{d}]: URL must contain {s}\n", .{ fc.name, fc.line_number, marker });
+        };
+        const repo = url_path[0..marker_index];
+        const after_marker = url_path[marker_index + marker.len ..];
+        var parts = std.mem.splitScalar(u8, after_marker, '/');
+        if (platform == .codeberg) _ = parts.next().?; // skip mode (e.g. "commit")
+        const ref = parts.next().?;
+        const path_with_query_and_fragment = parts.rest();
+
+        var location = std.mem.splitScalar(u8, path_with_query_and_fragment, '#');
+        const path_with_query = location.first();
+        const path_end = std.mem.findScalar(u8, path_with_query, '?') orelse path_with_query.len;
+        return .{
+            .host = host,
+            .platform = platform,
+            .repo = repo,
+            .ref = ref,
+            .path_with_query = path_with_query,
+            .path = path_with_query[0..path_end],
+            .fragment = location.next(),
+        };
+    }
+
+    fn range(source: SliceSource) !?SourceRange {
+        var parts = std.mem.splitScalar(u8, source.fragment orelse return null, '-');
+        const first = std.mem.cutPrefix(u8, parts.first(), "L") orelse return error.InvalidRange;
+        const start = try std.fmt.parseUnsigned(usize, first, 10);
+        const end = if (parts.next()) |last| end: {
+            const digits = if (source.platform == .gitlab) last else std.mem.cutPrefix(u8, last, "L") orelse return error.InvalidRange;
+            break :end try std.fmt.parseUnsigned(usize, digits, 10);
+        } else start;
+        return .{ .start = start, .end = end };
+    }
+};
+
+const SourceRange = struct {
+    start: usize,
+    end: usize,
+
+    fn fragment(range: SourceRange, allocator: std.mem.Allocator, platform: Platform) ![]const u8 {
+        const separator = if (platform == .gitlab) "-" else "-L";
+        return allocator.print("#L{d}{s}{d}", .{ range.start, separator, range.end });
+    }
+
+    fn parse(text: []const u8) !SourceRange {
+        var parts = std.mem.splitScalar(u8, text, '-');
+        const start = try positiveLine(parts.first());
+        const end = if (parts.next()) |last| try positiveLine(last) else start;
+        if (parts.next() != null or start > end) return error.InvalidRange;
+        return .{ .start = start, .end = end };
+    }
+};
+
+fn positiveLine(text: []const u8) !usize {
+    for (text) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidLine;
+    const line = try std.fmt.parseUnsigned(usize, text, 10);
+    if (line == 0) return error.InvalidLine;
+    return line;
+}
+
+const Rerange = struct {
+    source_path: ?[]const u8 = null,
+    range: SourceRange,
+
+    fn parse(text: []const u8) !Rerange {
+        const colon = std.mem.findScalarLast(u8, text, ':') orelse return .{ .range = try SourceRange.parse(text) };
+        if (colon == 0) return error.InvalidRange;
+        return .{ .source_path = text[0..colon], .range = try SourceRange.parse(text[colon + 1 ..]) };
+    }
+
+    fn matches(request: Rerange, source: SliceSource) !bool {
+        if (request.source_path) |suffix| {
+            const prefix = std.mem.cutSuffix(u8, source.path, suffix) orelse return false;
+            if (prefix.len != 0 and prefix[prefix.len - 1] != '/') return false;
+        }
+        const old = try source.range() orelse return false;
+        return @max(request.range.start, old.start) <= @min(request.range.end, old.end);
+    }
+
+    // Resolve the target from the destination snapshot before fetching any pin.
+    // Nested markers belong to the outer slice's copied text.
+    fn selectLine(request: Rerange, initial: FileContext, input: std.mem.SplitIterator(u8, .scalar), filter: PlatformFilter) !usize {
+        var fc = initial;
+        var lines = input;
+        var first: ?struct { line: usize, url: []const u8 } = null;
+        var ambiguous = false;
+        while (lines.next()) |line| : (fc.line_number += 1) {
+            if (!mightMatchTag(line)) continue;
+            const match = matchesTag(&fc, line) orelse continue;
+            const tag = parseTag(&fc, match, line) orelse continue;
+            if (tag.action == .get) continue;
+            const marker_line = fc.line_number;
+            _ = skipToEndLine(&fc, &lines, tag.indent);
+            const source = SliceSource.parse(&fc, tag.url);
+            if (source.ref.len != 40 or !filter.isEnabled(source.platform) or !try request.matches(source)) continue;
+            if (first) |prior| {
+                if (!ambiguous) std.log.info("{s}:{d} matches {s}", .{ fc.name, prior.line, prior.url });
+                std.log.info("{s}:{d} matches {s}", .{ fc.name, marker_line, tag.url });
+                ambiguous = true;
+            } else first = .{ .line = marker_line, .url = tag.url };
+        }
+        if (ambiguous) return error.AmbiguousSlices;
+        return if (first) |target| target.line else error.NoMatchingSlice;
+    }
+};
+
+/// The inputs include each selected line's LF, so zero lines and one blank
+/// line remain distinct, even at the end of the selection.
+fn partitionRange(text: []const u8, range: SourceRange, overlap: SourceRange) struct { prefix: []const u8, kept: []const u8, suffix: []const u8 } {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    for (range.start..overlap.start) |_| _ = lines.next().?;
+    const kept_start = text.len - lines.rest().len;
+    for (0..overlap.end - overlap.start + 1) |_| _ = lines.next().?;
+    const kept_end = text.len - lines.rest().len;
+    return .{ .prefix = text[0..kept_start], .kept = text[kept_start..kept_end], .suffix = text[kept_end..] };
+}
+
+fn rerangeSlice(
+    allocator: std.mem.Allocator,
+    fc: *FileContext,
+    updated_bytes: *std.ArrayList(u8),
+    lines: *std.mem.SplitIterator(u8, .scalar),
+    current_line: []const u8,
+    tag: SliceTag,
+    platform: Platform,
+    base: FormattedBase,
+    source_file: []const u8,
+    old: SourceRange,
+    new: SourceRange,
+    own_style: ?Indent,
+) !SliceStatus {
+    const line_count = std.mem.count(u8, source_file, "\n") + @intFromBool(source_file.len > 0 and source_file[source_file.len - 1] != '\n');
+    if (new.end > line_count) return error.RangeOutsideSource;
+    const local = readLocalSlice(fc, lines, current_line, tag.indent);
+    if (old.start == new.start and old.end == new.end) {
+        try updated_bytes.appendSlice(allocator, local.tagged);
+        return .updated;
+    }
+
+    const selected = getLines(source_file, new.start, new.end);
+    var source_indent = tag.base_indent;
+    indent_module.detectInFile(indentContext(fc), &source_indent, source_file, selected);
+    const destination = destinationIndent(tag.indent, fc.outside_indent, own_style orelse source_indent);
+    var suspicious: std.ArrayList(usize) = .empty;
+    const formatted = try matchIndent(allocator, fc, selected, destination, source_indent, &suspicious);
+    const incoming = try std.mem.concat(allocator, u8, &.{ formatted, "\n" });
+
+    const body = body: {
+        const current = try eol_module.canonicalize(allocator, local.body);
+        const local_has_lines = local.body.ptr != local.end_line.ptr;
+        if (local_has_lines and std.mem.eql(u8, current, base.indented)) break :body incoming;
+
+        const overlap = SourceRange{ .start = @max(new.start, old.start), .end = @min(new.end, old.end) };
+        std.debug.assert(overlap.start <= overlap.end);
+        const old_text = try std.mem.concat(allocator, u8, &.{ base.indented, "\n" });
+        const before = partitionRange(old_text, old, overlap);
+        const after = partitionRange(incoming, new, overlap);
+        const current_text = if (local_has_lines) try std.mem.concat(allocator, u8, &.{ current, "\n" }) else "";
+        const tail = std.mem.cutPrefix(u8, current_text, before.prefix) orelse return error.EditedEdge;
+        var kept = std.mem.cutSuffix(u8, tail, before.suffix) orelse return error.EditedEdge;
+        if (kept.len > 0 and kept[kept.len - 1] != '\n') return error.EditedEdge;
+
+        // A different first line can change the indentation of the overlap.
+        // Take shared lines straight from the newly formatted pin. Position
+        // edited lines via the source so they shift by the same amount.
+        if (kept.len > 0 and !std.mem.eql(u8, before.kept, after.kept)) {
+            const at_source = try matchIndent(allocator, fc, kept, base.source, base.destination, &suspicious);
+            const positioned = try matchIndent(allocator, fc, at_source, destination, source_indent, &suspicious);
+            kept = try withBaseLines(allocator, kept, positioned, before.kept, after.kept);
+        }
+        break :body try std.mem.concat(allocator, u8, &.{ after.prefix, kept, after.suffix });
+    };
+
+    // Only the fragment changes. In particular the original SHA, freeze
+    // state, tag spacing, and any text after a paired comment are retained.
+    const fragment = std.mem.findScalar(u8, tag.url, '#').?;
+    const url_start = tag.url.ptr - current_line.ptr;
+    try updated_bytes.appendSlice(allocator, current_line[0 .. url_start + fragment]);
+    try updated_bytes.appendSlice(allocator, try new.fragment(allocator, platform));
+    try updated_bytes.appendSlice(allocator, current_line[url_start + tag.url.len ..]);
+    try updated_bytes.append(allocator, '\n');
+    try updated_bytes.appendSlice(allocator, try eol_module.convert(allocator, if (body.len == 0) "\n" else body, fc.eol));
+    try updated_bytes.appendSlice(allocator, local.end_line);
+    try maybeAppendNewline(allocator, updated_bytes, lines);
+    return .updated;
+}
+
 const GitRange = struct {
     start: usize,
     len: usize,
@@ -1943,8 +2179,7 @@ fn parseRange(range_str: []const u8) !GitRange {
     var parts = std.mem.splitScalar(u8, range_str, ',');
     const start_str = parts.next().?;
     const start = try std.fmt.parseUnsigned(usize, start_str[1..], 10);
-    const len_str = parts.next().?;
-    const len = try std.fmt.parseUnsigned(usize, len_str, 10);
+    const len = if (parts.next()) |len_str| try std.fmt.parseUnsigned(usize, len_str, 10) else 1;
     return .{ .start = start, .len = len };
 }
 
@@ -2672,6 +2907,250 @@ test "destination evidence excludes directives and complete slices, including ne
     }
 }
 
+const test_old_sha = "1111111111111111111111111111111111111111";
+const test_new_sha = "2222222222222222222222222222222222222222";
+const test_url = "https://github.com/example/repo/blob/";
+
+fn expectRefresh(
+    file: []const u8,
+    old_source: []const u8,
+    new_source: []const u8,
+    before: []const u8,
+    after: []const u8,
+) !void {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var sha_cache = ShaCache.init(std.testing.allocator);
+    defer sha_cache.deinit();
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var unmigrated: usize = 0;
+    const ctx = GlobalContext{
+        .arena = &arena,
+        .io = io,
+        .environ = &env,
+        .cache_dir = tmp.dir,
+        .sha_cache = &sha_cache,
+        .platform_filter = .{},
+        .use_gitignore = false,
+        .update_mode = .all,
+        .unmigrated = &unmigrated,
+    };
+
+    const cache = "files/example/repo/src/";
+    try tmp.dir.createDirPath(io, cache ++ "1");
+    try tmp.dir.createDirPath(io, cache ++ "2");
+    try tmp.dir.writeFile(io, .{ .sub_path = cache ++ "1/" ++ test_old_sha[1..], .data = old_source });
+    try tmp.dir.writeFile(io, .{ .sub_path = cache ++ "2/" ++ test_new_sha[1..], .data = new_source });
+    try sha_cache.put(.{ .platform = .github, .repo = "example/repo", .ref = "HEAD" }, test_new_sha);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = before });
+    for (0..2) |_| {
+        try updateFile(ctx, tmp.dir, file);
+        const result = try tmp.dir.readFileAlloc(io, file, std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(after, result);
+    }
+}
+
+test "a preceding replacement in YAML ends before the selected key" {
+    const opening = "tokens:\n  - name: EOF\n    id: 1\n";
+    const last = "  - name: END\n";
+    const inserted = "  - name: PLUS\n";
+    try expectRefresh(
+        "ruby.yml",
+        "warnings:\n  - OLD\n" ++ opening ++ last ++ "flags:\n",
+        "warnings:\n  - name: NEW\n    message: new\n" ++ opening ++ inserted ++ last ++ "flags:\n",
+        "# copyv: " ++ test_url ++ test_old_sha ++ "/src#L3-L6 begin\n" ++ opening ++ last ++ "# copyv: end\n",
+        "# copyv: " ++ test_url ++ test_new_sha ++ "/src#L4-L8 begin\n" ++ opening ++ inserted ++ last ++ "# copyv: end\n",
+    );
+}
+
+test "an insertion before an unchanged macro is outside its slice" {
+    const body = "#define get_token(read) token(read)\nstatic Token\ntoken(Read read)\n{ return read.current;\n}\n";
+    try expectRefresh(
+        "prolog.c",
+        "/* previous */\n\n" ++ body,
+        "/* previous */\n\n/* blobs */\nint blob(void);\n\n" ++ body,
+        "// copyv: " ++ test_url ++ test_old_sha ++ "/src#L3-L7 begin\n" ++ body ++ "// copyv: end\n",
+        "// copyv: " ++ test_url ++ test_new_sha ++ "/src#L6-L10 begin\n" ++ body ++ "// copyv: end\n",
+    );
+}
+
+test "an indented partial function follows its documentation and keeps interior edits" {
+    const opening = "    /*!\n    @brief scan a string literal\n    */\n";
+    const old = "    int scan() {\n        return value;\n";
+    const new = "    int scan() {\n        prepare();\n        return value;\n";
+    const local = "/*!\n@brief scan a string literal\n*/\nint scan() {\n";
+    try expectRefresh(
+        "json.hpp",
+        "class Lexer {\n" ++ opening ++ old ++ "    }\n};\n",
+        "class Lexer {\n    /// scan helper\n    int helper();\n" ++ opening ++ new ++ "    }\n};\n",
+        "// copyv: " ++ test_url ++ test_old_sha ++ "/src#L2-L6 begin\n" ++ local ++ "    return value;\n// copyv: end\n",
+        "// copyv: " ++ test_url ++ test_new_sha ++ "/src#L4-L9 begin\n" ++ local ++ "    prepare();\n    return value;\n// copyv: end\n",
+    );
+}
+
+test "a surviving first line excludes an adjacent helper even when the following lines change" {
+    const opening = "void skip()\n{\n";
+    const old = opening ++ "    advance();\n}\n";
+    const new = "bool ready();\n" ++ opening ++ "    if (ready()) advance();\n}\n";
+    try expectRefresh(
+        "lexer.hpp",
+        "int previous;\n" ++ old,
+        "int previous;\n" ++ new,
+        "// copyv: " ++ test_url ++ test_old_sha ++ "/src#L2-L5 begin\n" ++ old ++ "// copyv: end\n",
+        "// copyv: " ++ test_url ++ test_new_sha ++ "/src#L3-L6 begin\n" ++ new["bool ready();\n".len..] ++ "// copyv: end\n",
+    );
+}
+
+test "a single selected line survives an insertion at the beginning of its source" {
+    try expectRefresh(
+        "single.c",
+        "selected\n",
+        "before\nselected\n",
+        "// copyv: " ++ test_url ++ test_old_sha ++ "/src#L1-L1 begin\nselected\n// copyv: end\n",
+        "// copyv: " ++ test_url ++ test_new_sha ++ "/src#L2-L2 begin\nselected\n// copyv: end\n",
+    );
+}
+
+test "lines added directly below a surviving last line join the slice" {
+    const body = "first\nsecond\nthird\n";
+    try expectRefresh(
+        "append.c",
+        body ++ "after\nmore\n",
+        body ++ "fourth\nafter\nmore\n",
+        "// copyv: " ++ test_url ++ test_old_sha ++ "/src#L1-L3 begin\n" ++ body ++ "// copyv: end\n",
+        "// copyv: " ++ test_url ++ test_new_sha ++ "/src#L1-L4 begin\n" ++ body ++ "fourth\n// copyv: end\n",
+    );
+}
+
+test "a slice just below the last hunk's context keeps its length" {
+    const context = "one\ntwo\nthree\n";
+    const body = "first\nsecond\nthird\nfourth\n";
+    try expectRefresh(
+        "below.c",
+        "old\n" ++ context ++ body ++ "after\n",
+        "new\nadded\n" ++ context ++ body ++ "after\n",
+        "// copyv: " ++ test_url ++ test_old_sha ++ "/src#L5-L8 begin\n" ++ body ++ "// copyv: end\n",
+        "// copyv: " ++ test_url ++ test_new_sha ++ "/src#L6-L9 begin\n" ++ body ++ "// copyv: end\n",
+    );
+}
+
+test "rerange parses positive inclusive source lines" {
+    try std.testing.expectEqual(SourceRange{ .start = 1, .end = 1 }, try SourceRange.parse("1"));
+    try std.testing.expectEqual(SourceRange{ .start = 2, .end = 4 }, try SourceRange.parse("2-4"));
+    for ([_][]const u8{ "", "0", "0-1", "2-1", "-1", "1-", "1-2-3", "L2", "1_0" }) |bad| {
+        if (SourceRange.parse(bad)) |_| return error.ExpectedInvalidRange else |_| {}
+    }
+}
+
+test "rerange splices pinned lines around local edits and protects edited edges" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var sha_cache = ShaCache.init(std.testing.allocator);
+    defer sha_cache.deinit();
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var unmigrated: usize = 0;
+    var ctx = GlobalContext{
+        .arena = &arena,
+        .io = io,
+        .environ = &env,
+        .cache_dir = tmp.dir,
+        .sha_cache = &sha_cache,
+        .platform_filter = .{},
+        .use_gitignore = false,
+        .update_mode = .all,
+        .unmigrated = &unmigrated,
+    };
+    const source = "parent\n  first\n  middle\n  last\nend\n";
+    const cache = "files/example/repo/src/1";
+    try tmp.dir.createDirPath(io, cache);
+    try tmp.dir.writeFile(io, .{ .sub_path = cache ++ "/" ++ test_old_sha[1..], .data = source });
+
+    const tag = "// copyv: " ++ test_url ++ test_old_sha ++ "/src#L";
+    const end = "// copyv: end\n";
+    const narrow = tag ++ "2-L4 begin\n";
+    const wide = tag ++ "1-L5 begin\n";
+    const edited = "first(local)\n    extra\nlast(local)\n";
+    const at_source = "  first(local)\n      extra\n  last(local)\n";
+    const pending = "// copyv: " ++ test_url ++ "main/src\r\n";
+    const frozen = pending ++ "/* copyv: https://gitlab.com/example/repo/-/blob/" ++ test_old_sha ++ "/src?q=1#L";
+    const note = "   freeze */ // local note\r\n";
+    const frozen_end = "/* copyv: end */";
+    const other = "// copyv: " ++ test_url ++ test_old_sha ++ "/other.hpp#L3-L7 begin\nlocal text\n" ++ end;
+    const another_src = "// copyv: " ++ test_url ++ test_old_sha ++ "/another/src#L3-L7 freeze\nfrozen text\n" ++ end;
+    const nested_src = "// copyv: " ++ test_url ++ test_old_sha ++ "/dir/src?q=1#L";
+    const nested = nested_src ++ "2-L4 begin\n" ++ edited ++ end;
+    const nested_wide = nested_src ++ "1-L5 begin\nparent\n" ++ at_source ++ "end\n" ++ end;
+    const whole = "// copyv: " ++ test_url ++ test_old_sha ++ "/whole begin\n" ++ other ++ end;
+    const nested_cache = "files/example/repo/dir/src/1";
+    try tmp.dir.createDirPath(io, nested_cache);
+    try tmp.dir.writeFile(io, .{ .sub_path = nested_cache ++ "/" ++ test_old_sha[1..], .data = source });
+
+    const Case = struct { request: []const u8, before: []const u8, after: ?[]const u8 = null, failure: ?anyerror = null };
+    const cases = [_]Case{
+        .{ .request = "1-5", .before = narrow ++ edited ++ end, .after = wide ++ "parent\n" ++ at_source ++ "end\n" ++ end },
+        .{ .request = "2-4", .before = wide ++ "parent\n" ++ at_source ++ "end\n" ++ end, .after = narrow ++ edited ++ end },
+        .{ .request = "3-5", .before = narrow ++ "first\nlocal a\nlocal b\nlast\n" ++ end, .after = tag ++ "3-L5 begin\nlocal a\nlocal b\nlast\nend\n" ++ end },
+        .{ .request = "1-5", .before = narrow ++ "  first\n  middle\n  last\n" ++ end, .after = wide ++ "parent\n    first\n    middle\n    last\nend\n" ++ end },
+        .{ .request = "3", .before = narrow ++ "first\nlast\n" ++ end, .after = tag ++ "3-L3 begin\n\n" ++ end },
+        .{ .request = "1", .before = tag ++ "2-L1 begin\n\n" ++ end, .failure = error.NoMatchingSlice },
+        .{ .request = "5", .before = narrow ++ "first\nmiddle\nlast\n" ++ end, .failure = error.NoMatchingSlice },
+        .{ .request = "2-4", .before = narrow ++ edited ++ end, .after = narrow ++ edited ++ end },
+        .{ .request = "3-4", .before = frozen ++ "2-4" ++ note ++ "first\r\nlocal\r\nlast\r\n" ++ frozen_end, .after = frozen ++ "3-4" ++ note ++ "local\r\nlast\r\n" ++ frozen_end },
+        .{ .request = "3-4", .before = narrow ++ edited ++ end, .failure = error.EditedEdge },
+        .{ .request = "2-3", .before = narrow ++ "first\nmiddle\nverylast\n" ++ end, .failure = error.EditedEdge },
+        .{ .request = "5", .before = narrow ++ edited ++ end, .failure = error.NoMatchingSlice },
+        .{ .request = "1-6", .before = narrow ++ edited ++ end, .failure = error.RangeOutsideSource },
+        .{ .request = "1-5", .before = other ++ narrow ++ edited ++ end, .failure = error.AmbiguousSlices },
+        .{ .request = "src:1-5", .before = narrow ++ edited ++ end ++ narrow ++ edited ++ end, .failure = error.AmbiguousSlices },
+        .{ .request = "src:1-5", .before = another_src ++ nested, .failure = error.AmbiguousSlices },
+        .{ .request = "dir/src:1-5", .before = another_src ++ nested, .after = another_src ++ nested_wide },
+        .{ .request = "rc:1-5", .before = narrow ++ edited ++ end, .failure = error.NoMatchingSlice },
+        .{ .request = "ir/src:1-5", .before = nested, .failure = error.NoMatchingSlice },
+        .{ .request = "src:1-5", .before = other ++ narrow ++ edited ++ end, .after = other ++ wide ++ "parent\n" ++ at_source ++ "end\n" ++ end },
+        .{ .request = "1-5", .before = whole ++ narrow ++ edited ++ end, .after = whole ++ wide ++ "parent\n" ++ at_source ++ "end\n" ++ end },
+        .{ .request = "4-5", .before = narrow ++ "first\nmiddle\nlocal\n" ++ end, .after = tag ++ "4-L5 begin\nlocal\nend\n" ++ end },
+        .{ .request = "1-5", .before = pending, .failure = error.NoMatchingSlice },
+    };
+
+    for (cases) |case| {
+        ctx.rerange = try Rerange.parse(case.request);
+        try tmp.dir.writeFile(io, .{ .sub_path = "test.c", .data = case.before });
+        if (case.failure) |err| {
+            try std.testing.expectError(err, updateFile(ctx, tmp.dir, "test.c"));
+        } else {
+            try updateFile(ctx, tmp.dir, "test.c");
+            try updateFile(ctx, tmp.dir, "test.c");
+        }
+        const actual = try tmp.dir.readFileAlloc(io, "test.c", std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(actual);
+        try std.testing.expectEqualStrings(case.after orelse case.before, actual);
+    }
+}
+
+test "whole-file JSON expansion and refresh use the opening marker's column" {
+    const old = "{\n  \"name\": \"old\",\n  \"rules\": {\n    \"first\": 1\n  }\n}\n";
+    const new = "{\n  \"name\": \"new\",\n  \"rules\": {\n    \"second\": 2\n  }\n}\n";
+    inline for (.{ "", "  " }) |indent| {
+        const start = "{\n" ++ indent ++ "\"$copyv\": \"" ++ test_url;
+        const end = indent ++ ",\"$$copyv\": \"end\"\n}\n";
+        const old_file = start ++ test_old_sha ++ "/src begin\",\n" ++ indent ++ "\"name\": \"old\",\n" ++
+            indent ++ "\"rules\": {\n" ++ indent ++ "  \"first\": 1\n" ++ indent ++ "}\n" ++ end;
+        const new_file = start ++ test_new_sha ++ "/src begin\",\n" ++ indent ++ "\"name\": \"new\",\n" ++
+            indent ++ "\"rules\": {\n" ++ indent ++ "  \"second\": 2\n" ++ indent ++ "}\n" ++ end;
+        try expectRefresh("grammar.json", old, new, start ++ test_new_sha ++ "/src\"\n}\n", new_file);
+        try expectRefresh("grammar.json", old, new, old_file, new_file);
+    }
+}
+
 test "get and track follow each source's style and merge local edits across an upstream reindent" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3009,6 +3488,7 @@ test "an indent policy chooses between the file's style, the slice's own and the
     const four_edited = "function f() {\n    start();\n    if (x) {\n        work(local);\n    }\n    if (y) {\n        done();\n    }\n}\n";
     const four_merged = "function f() {\n    begin();\n    if (x) {\n        work(local);\n    }\n    if (y) {\n        done();\n    }\n}\n";
     const two = "function f() {\n  start();\n  if (x) {\n    work();\n  }\n  if (y) {\n    done();\n  }\n}\n";
+    const two_moved = "  function f() {\n    start();\n    if (x) {\n      work();\n    }\n    if (y) {\n      done();\n    }\n  }\n";
     const two_edited = "function f() {\n  start();\n  if (x) {\n    work(local);\n  }\n  if (y) {\n    done();\n  }\n}\n";
     const two_merged = "function f() {\n  begin();\n  if (x) {\n    work(local);\n  }\n  if (y) {\n    done();\n  }\n}\n";
     const tabbed = "function f() {\n\tstart();\n\tif (x) {\n\t\twork();\n\t}\n\tif (y) {\n\t\tdone();\n\t}\n}\n";
@@ -3024,7 +3504,7 @@ test "an indent policy chooses between the file's style, the slice's own and the
 
     const Case = struct {
         migrate: bool = false,
-        reindent: ?IndentSetting = null,
+        reindent: ?Reindent = null,
         new_slice_indent: ?IndentSetting = null,
         pinned: bool = false,
         freeze: bool = false,
@@ -3036,7 +3516,7 @@ test "an indent policy chooses between the file's style, the slice's own and the
         // `theirs` keeps the source's style in a file that shows another, and
         // the tag carries it into later updates.
         .{
-            .reindent = .theirs,
+            .reindent = .{ .to = .theirs },
             .file = two_space_file ++ pinned ++ " begin\n" ++ two_edited ++ end,
             .expected = two_space_file ++ pinned ++ " indent theirs begin\n" ++ four_edited ++ end,
         },
@@ -3048,7 +3528,7 @@ test "an indent policy chooses between the file's style, the slice's own and the
         // `ours` in a file that shows no style leaves the slice in the style
         // it is in, through a reindent, an update and a migration.
         .{
-            .reindent = .ours,
+            .reindent = .{ .to = .ours },
             .file = pinned ++ " freeze\n" ++ two ++ end ++ pinned ++ " begin\n" ++ two_edited ++ end,
             .expected = pinned ++ " indent ours freeze\n" ++ two ++ end ++ pinned ++ " indent ours begin\n" ++ two_edited ++ end,
         },
@@ -3070,32 +3550,44 @@ test "an indent policy chooses between the file's style, the slice's own and the
         },
         // `auto` drops the policy, and a style drops it for that style.
         .{
-            .reindent = .auto,
+            .reindent = .{ .to = .auto },
             .file = pinned ++ " indent ours begin\n" ++ two_edited ++ end,
             .expected = pinned ++ " begin\n" ++ four_edited ++ end,
         },
         .{
-            .reindent = .{ .spaces = 2 },
+            .reindent = .{ .to = .{ .spaces = 2 } },
             .file = pinned ++ " indent theirs begin\n" ++ four_edited ++ end,
             .expected = pinned ++ " indent 2 begin\n" ++ two_edited ++ end,
         },
         .{
-            .reindent = .{ .tabs = null },
+            .reindent = .{ .to = .{ .tabs = null } },
             .file = pinned ++ " begin\n" ++ four_edited ++ end,
             .expected = pinned ++ " indent tabs begin\n" ++ tabbed_edited ++ end,
+        },
+        // Without a style, a reindent keeps the tag's setting, and brings an
+        // unedited body along after its tags were moved.
+        .{
+            .reindent = .as_tagged,
+            .file = "  " ++ pinned ++ " indent 2 begin\n" ++ two ++ "  " ++ end,
+            .expected = "  " ++ pinned ++ " indent 2 begin\n" ++ two_moved ++ "  " ++ end,
+        },
+        .{
+            .reindent = .as_tagged,
+            .file = pinned ++ " indent ours begin\n" ++ two_edited ++ end,
+            .expected = pinned ++ " indent ours begin\n" ++ two_edited ++ end,
         },
         // A reindent implies `--pinned`, so stating both is the same reindent:
         // the slice stays behind HEAD and the pending tag stays unexpanded.
         .{
             .pinned = true,
-            .reindent = .{ .tabs = null },
+            .reindent = .{ .to = .{ .tabs = null } },
             .head = changed_sha,
             .file = pinned ++ " begin\n" ++ four_edited ++ end ++ pinned ++ "\n",
             .expected = pinned ++ " indent tabs begin\n" ++ tabbed_edited ++ end ++ pinned ++ "\n",
         },
         .{
             .pinned = true,
-            .reindent = .auto,
+            .reindent = .{ .to = .auto },
             .head = changed_sha,
             .file = pinned ++ " indent ours begin\n" ++ two_edited ++ end,
             .expected = pinned ++ " begin\n" ++ four_edited ++ end,
@@ -3103,12 +3595,12 @@ test "an indent policy chooses between the file's style, the slice's own and the
         // A tag restates the policy to drop a style set by a directive, and
         // keeps its commands other than `indent`.
         .{
-            .reindent = .theirs,
+            .reindent = .{ .to = .theirs },
             .file = spaces_2_directive ++ pinned ++ " base-indent spaces 4 begin\n" ++ two_edited ++ end,
             .expected = spaces_2_directive ++ pinned ++ " our-indent theirs base-indent spaces 4 begin\n" ++ four_edited ++ end,
         },
         .{
-            .reindent = .auto,
+            .reindent = .{ .to = .auto },
             .file = spaces_2_directive ++ pinned ++ " indent theirs begin\n" ++ four_edited ++ end,
             .expected = spaces_2_directive ++ pinned ++ " indent auto begin\n" ++ four_edited ++ end,
         },
@@ -3231,13 +3723,13 @@ test "migration preserves local edits and the bytes surrounding a tag" {
         source: []const u8,
         before: []const u8,
         after: []const u8,
-        reindent: ?IndentSetting = null,
+        reindent: ?Reindent = null,
         force_eol: ?Eol = null,
     };
     const cases = [_]Case{
         .{ .file = "dst.c", .source = range_source, .before = slice_only, .after = fresh },
-        .{ .file = "dst.c", .source = range_source, .before = whole_file, .after = fresh, .reindent = .{ .spaces = 4 } },
-        .{ .file = "dst.c", .source = range_source, .before = whole_file, .after = whole_file, .migrate = false, .reindent = .{ .spaces = 4 } },
+        .{ .file = "dst.c", .source = range_source, .before = whole_file, .after = fresh, .reindent = .{ .to = .{ .spaces = 4 } } },
+        .{ .file = "dst.c", .source = range_source, .before = whole_file, .after = whole_file, .migrate = false, .reindent = .{ .to = .{ .spaces = 4 } } },
         // With f476310 the range alone decided the source width. Its closing
         // deindent settled a tie with the destination file type's default.
         .{
@@ -3307,14 +3799,14 @@ test "migration preserves local edits and the bytes surrounding a tag" {
             .source = "f() {\n  one();\n  two();\n}\n",
             .before = "/* copyv: " ++ codeberg ++ " indent   3 freeze */ // local note\r\nf() {\r\n   one();\r\n   two(local);\r\n}\r\n/* copyv: end */",
             .after = "/* copyv: " ++ codeberg ++ " indent 4 freeze */ // local note\r\nf() {\r\n    one();\r\n    two(local);\r\n}\r\n/* copyv: end */",
-            .reindent = .{ .spaces = 4 },
+            .reindent = .{ .to = .{ .spaces = 4 } },
         },
         .{
             .file = "dst.json",
             .source = "  \"value\": 1\n",
             .before = json_tag ++ " begin" ++ json_tail,
             .after = json_tag ++ " indent theirs begin" ++ json_tail,
-            .reindent = .theirs,
+            .reindent = .{ .to = .theirs },
         },
         .{
             .file = "dst.c",
@@ -3328,7 +3820,7 @@ test "migration preserves local edits and the bytes surrounding a tag" {
             .source = "f();\n",
             .before = "// copyv: " ++ github ++ " begin\nf();\n// copyv: end",
             .after = "// copyv: " ++ github ++ " indent 2 begin\r\nf();\r\n// copyv: end",
-            .reindent = .{ .spaces = 2 },
+            .reindent = .{ .to = .{ .spaces = 2 } },
             .force_eol = .crlf,
         },
     };
@@ -3356,13 +3848,9 @@ test {
 
 const package_version = @import("build_options").version;
 
-/// Identifies what `copyv --migrate` brings a repository's slices up to: so
-/// far, the rules that decide how a slice is indented in its destination.
-/// Bump the package major version with any change that could write an existing slice differently,
-/// whether its indentation or its tags, so that a migration is asked for and
-/// brings every slice up to date at once. Otherwise a slice written by the
-/// older version is brought up to date only when its source next changes, and
-/// a frozen one never is.
+/// Identifies the stored slice format. Bump the package major when existing
+/// tags or bodies need conversion at their current source revisions and ranges.
+/// Fixes to relocation between revisions keep the same migration version.
 const migration_version = (std.SemanticVersion.parse(package_version) catch unreachable).major;
 const migration_version_file = ".copyv-version";
 
@@ -3419,6 +3907,9 @@ const usage_text =
     \\                                leave pending URL and get tags unexpanded, so
     \\                                that only what other options ask for changes,
     \\                                such as --force-lf or --reindent
+    \\      --rerange [SOURCE:]START-END FILE
+    \\                                Resize the one pinned slice overlapping these
+    \\                                upstream lines. SOURCE is a path or filename
     \\      --freeze                  Expand pending URLs at the revisions they name
     \\                                as frozen slices. Skip existing slices
     \\      --changed                 Rewrite only slices whose source content
@@ -3429,14 +3920,16 @@ const usage_text =
     \\      --indent=<style>          Indent the slices this run creates as if their
     \\                                tags said `indent <style>`, and write that on
     \\                                them. A tag's own `indent` takes precedence
-    \\      --reindent=<style>        Give every existing slice visited the indent
-    \\                                setting <style>, replacing its tag's own, and
-    \\                                reindent it to match. Implies --pinned.
-    \\                                With --migrate, migrates slices to that setting
+    \\      --reindent[=<style>]      Reindent every existing slice visited to match
+    \\                                its tag's indent setting, at its current
+    \\                                commit. With <style>, first replace that
+    \\                                setting. Implies --pinned. With --migrate,
+    \\                                migrates slices to that setting. A style must
+    \\                                be attached with `=`
     \\      --migrate                 Only bring existing slices up to date with
     \\                                this version of copyv. Implies --pinned.
     \\                                Required once after an upgrade that changes
-    \\                                how slices are written
+    \\                                their stored format at the current pin
     \\      --skip-migrate            Update even though the slices have not been
     \\                                migrated to this version of copyv
     \\      --force-lf                Write every visited slice with LF endings
@@ -3497,8 +3990,9 @@ pub fn main(init: std.process.Init) !void {
     var freeze = false;
     var migrate = false;
     var skip_migrate = false;
-    var reindent: ?IndentSetting = null;
+    var reindent: ?Reindent = null;
     var new_slice_indent: ?IndentSetting = null;
+    var rerange: ?Rerange = null;
     var paths: std.ArrayList([]const u8) = .empty;
     defer paths.deinit(gpa);
     var options_ended = false;
@@ -3511,7 +4005,7 @@ pub fn main(init: std.process.Init) !void {
 
         const is_platform = std.mem.startsWith(u8, arg, "--platform");
         const is_no_platform = !is_platform and std.mem.startsWith(u8, arg, "--no-platform");
-        const is_reindent = std.mem.eql(u8, arg, "--reindent") or std.mem.startsWith(u8, arg, "--reindent=");
+        const is_reindent = std.mem.startsWith(u8, arg, "--reindent=");
         const is_indent = std.mem.eql(u8, arg, "--indent") or std.mem.startsWith(u8, arg, "--indent=");
 
         if (std.mem.eql(u8, arg, "--")) {
@@ -3556,6 +4050,12 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, arg, "--changes-or-moves"))
         {
             update_mode = .changed_or_moved;
+        } else if (std.mem.eql(u8, arg, "--rerange") or std.mem.startsWith(u8, arg, "--rerange=")) {
+            if (rerange != null) fatal("--rerange selects one slice at a time", .{});
+            const value = if (std.mem.cutPrefix(u8, arg, "--rerange=")) |v| v else arg_it.next() orelse fatal("--rerange requires START-END", .{});
+            rerange = Rerange.parse(value) catch fatal("Invalid --rerange selector '{s}'. Expected [SOURCE:]START-END, for example lexer.hpp:2401-2592.", .{value});
+        } else if (std.mem.eql(u8, arg, "--reindent")) {
+            reindent = .as_tagged;
         } else if (is_reindent or is_indent) {
             const name = if (is_reindent) "--reindent" else "--indent";
             const value = if (std.mem.find(u8, arg, "=")) |eq_idx|
@@ -3565,7 +4065,7 @@ pub fn main(init: std.process.Init) !void {
             const setting = parseIndentSetting(value) orelse {
                 fatal("Unknown {s} value: {s} (expected " ++ indent_setting_values ++ ")", .{ name, value });
             };
-            if (is_reindent) reindent = setting else new_slice_indent = setting;
+            if (is_reindent) reindent = .{ .to = setting } else new_slice_indent = setting;
         } else if (std.mem.eql(u8, arg, "--freeze")) {
             freeze = true;
         } else if (std.mem.eql(u8, arg, "--pinned")) {
@@ -3595,6 +4095,22 @@ pub fn main(init: std.process.Init) !void {
                 "so stale line endings would not be rewritten",
             .{},
         );
+    }
+
+    if (rerange != null) {
+        if (paths.items.len != 1) fatal("--rerange requires one destination file", .{});
+        if (migrate or reindent != null or freeze or new_slice_indent != null or force_eol != null or update_mode != .all)
+            fatal("Run --rerange separately from refresh and formatting options", .{});
+    }
+
+    // `--reindent <style>` used to name a style. It now reads the word as a
+    // path, so catch that before any other path is reindented.
+    if (reindent != null and reindent.? == .as_tagged) {
+        for (paths.items) |path| {
+            if (parseIndentSetting(path) == null) continue;
+            _ = cwd.statFile(io, path, .{}) catch
+                fatal("Cannot open {s}. To reindent to a style, attach it: --reindent={s}", .{ path, path });
+        }
     }
 
     const pinned_only = pinned or migrate or reindent != null;
@@ -3690,6 +4206,7 @@ pub fn main(init: std.process.Init) !void {
         .use_gitignore = repo_root_found,
         .update_mode = update_mode,
         .pinned = pinned,
+        .rerange = rerange,
         .freeze = freeze,
         .force_eol = force_eol,
         .migrate = migrate,
@@ -3703,7 +4220,16 @@ pub fn main(init: std.process.Init) !void {
             fatal("Cannot open {s}: {t}", .{ path, err });
         };
 
-        try recursivelyUpdate(ctx, cwd, path, stat.kind);
+        if (rerange) |request| {
+            if (stat.kind != .file) fatal("--rerange requires one destination file", .{});
+            updateFile(ctx, cwd, path) catch |err| switch (err) {
+                error.NoMatchingSlice => fatal("{s}: no matching pinned slice overlaps upstream lines {d}-{d}", .{ path, request.range.start, request.range.end }),
+                error.AmbiguousSlices => fatal("{s}: multiple slices match. Narrow the source path or range to select one slice.", .{path}),
+                error.RangeOutsideSource => fatal("Requested range exceeds the pinned source in {s}", .{path}),
+                error.EditedEdge => fatal("{s}: the new range would remove local edits. Move or resolve those edits first. The file was left untouched.", .{path}),
+                else => return err,
+            };
+        } else try recursivelyUpdate(ctx, cwd, path, stat.kind);
     }
 
     if (unmigrated > 0) {
