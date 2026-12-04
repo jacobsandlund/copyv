@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("testing.zig").repeat;
 const indent_module = @import("indent.zig");
 const eol_module = @import("eol.zig");
 
@@ -532,7 +533,7 @@ fn updateFile(
     } else {
         std.log.debug("Updating file: {s}", .{file_name});
     }
-    const ext = std.fs.path.extension(file_name);
+    const ext = std.Io.Dir.path.extension(file_name);
     const file_type_info = file_type_info_map.get(ext) orelse
         file_type_info_map.get(file_name) orelse return;
 
@@ -605,7 +606,7 @@ fn updateFile(
             .argv = &.{ "git", "rev-parse", "--show-prefix" },
         });
         const prefix = std.mem.trimEnd(u8, prefix_result.stdout, &std.ascii.whitespace);
-        const git_path = try std.fs.path.join(allocator, &.{ prefix, file_name });
+        const git_path = try std.Io.Dir.path.join(allocator, &.{ prefix, file_name });
         std.log.warn("File has conflicts: {s}\n", .{git_path});
     }
 }
@@ -621,7 +622,7 @@ fn maybeAppendNewline(
 }
 
 fn mightMatchTag(line: []const u8) bool {
-    return std.mem.indexOf(u8, line, "copyv") != null;
+    return std.mem.find(u8, line, "copyv") != null;
 }
 
 const line_whitespace = " \t\r";
@@ -816,12 +817,12 @@ fn tagPayload(match: Match, line: []const u8) []const u8 {
     switch (match.comment) {
         .line => {},
         .paired => |p| {
-            if (std.mem.lastIndexOf(u8, line_remainder, p.end)) |idx| {
+            if (std.mem.findLast(u8, line_remainder, p.end)) |idx| {
                 line_remainder = line_remainder[0..idx];
             }
         },
         .json => {
-            if (std.mem.lastIndexOf(u8, line_remainder, "\"")) |idx| {
+            if (std.mem.findLast(u8, line_remainder, "\"")) |idx| {
                 line_remainder = line_remainder[0..idx];
             }
         },
@@ -998,7 +999,7 @@ fn updateSlice(
     const new_indent = tag.new_indent;
     const url_with_line_numbers = tag.url;
     const after_protocol = url_with_line_numbers["https://".len..];
-    const host_end = std.mem.indexOfScalar(u8, after_protocol, '/') orelse {
+    const host_end = std.mem.findScalar(u8, after_protocol, '/') orelse {
         std.debug.panic("{s}[{d}]: URL must contain path after host\n", .{ fc.name, fc.line_number });
     };
     const host = after_protocol[0..host_end];
@@ -1017,7 +1018,7 @@ fn updateSlice(
         .gitlab => "/-/blob/",
         .codeberg => "/src/",
     };
-    const marker_index = std.mem.indexOf(u8, url_path, marker) orelse {
+    const marker_index = std.mem.find(u8, url_path, marker) orelse {
         std.debug.panic("{s}[{d}]: URL must contain {s}\n", .{ fc.name, fc.line_number, marker });
     };
     const repo = url_path[0..marker_index];
@@ -1055,10 +1056,10 @@ fn updateSlice(
         return migrateSlice(allocator, fc, updated_bytes, lines, match, current_line, tag.indent, indent, null, ctx.force_eol);
     }
 
-    const fragment_index = std.mem.indexOfScalar(u8, path_with_query_and_fragment, '#');
+    const fragment_index = std.mem.findScalar(u8, path_with_query_and_fragment, '#');
     const whole_file = fragment_index == null;
     const path_with_query = path_with_query_and_fragment[0..(fragment_index orelse path_with_query_and_fragment.len)];
-    const path_end = std.mem.indexOfScalar(u8, path_with_query, '?') orelse path_with_query.len;
+    const path_end = std.mem.findScalar(u8, path_with_query, '?') orelse path_with_query.len;
     const path = path_with_query[0..path_end];
 
     var base_start: usize = undefined;
@@ -1518,12 +1519,11 @@ fn updateSlice(
     const line_fragment = if (whole_file)
         ""
     else switch (platform) {
-        .github, .codeberg => try std.fmt.allocPrint(allocator, "#L{d}-L{d}", .{ new_start, new_end }),
-        .gitlab => try std.fmt.allocPrint(allocator, "#L{d}-{d}", .{ new_start, new_end }),
+        .github, .codeberg => try allocator.print("#L{d}-L{d}", .{ new_start, new_end }),
+        .gitlab => try allocator.print("#L{d}-{d}", .{ new_start, new_end }),
     };
     const begin = switch (platform) {
-        .github, .codeberg => try std.fmt.allocPrint(
-            allocator,
+        .github, .codeberg => try allocator.print(
             "https://{s}/{s}/{s}/{s}/{s}{s} {s}",
             .{
                 host,
@@ -1535,8 +1535,7 @@ fn updateSlice(
                 commands,
             },
         ),
-        .gitlab => try std.fmt.allocPrint(
-            allocator,
+        .gitlab => try allocator.print(
             "https://{s}/{s}/-/blob/{s}/{s}{s} {s}",
             .{
                 host,
@@ -1597,7 +1596,7 @@ fn appendTag(
         .json => {
             if (std.mem.eql(u8, contents, "end")) {
                 const items = updated_bytes.items;
-                const last = std.mem.lastIndexOfNone(u8, items, &std.ascii.whitespace);
+                const last = std.mem.findLastNone(u8, items, &std.ascii.whitespace);
                 const has_trailing_comma = last != null and items[last.?] == ',';
                 if (has_trailing_comma) {
                     try updated_bytes.appendSlice(allocator, "\"$$copyv\": \"end\"");
@@ -1782,7 +1781,7 @@ fn appendStyle(
         }
     }
     if (style_width) |width| {
-        try words.append(allocator, try std.fmt.allocPrint(allocator, "{d}", .{width}));
+        try words.append(allocator, try allocator.print("{d}", .{width}));
     }
 }
 
@@ -1924,12 +1923,12 @@ fn fetchLatestCommitSha(
     if (sha_cache.get(cache_key)) |sha| return sha;
 
     const api_url = switch (platform) {
-        .github => try std.fmt.allocPrint(allocator, "https://api.github.com/repos/{s}/commits/{s}", .{ repo, ref }),
+        .github => try allocator.print("https://api.github.com/repos/{s}/commits/{s}", .{ repo, ref }),
         .gitlab => blk: {
             const encoded_repo = try std.mem.replaceOwned(u8, allocator, repo, "/", "%2F");
-            break :blk try std.fmt.allocPrint(allocator, "https://gitlab.com/api/v4/projects/{s}/repository/commits/{s}", .{ encoded_repo, ref });
+            break :blk try allocator.print("https://gitlab.com/api/v4/projects/{s}/repository/commits/{s}", .{ encoded_repo, ref });
         },
-        .codeberg => try std.fmt.allocPrint(allocator, "https://codeberg.org/api/v1/repos/{s}/git/commits/{s}", .{ repo, ref }),
+        .codeberg => try allocator.print("https://codeberg.org/api/v1/repos/{s}/git/commits/{s}", .{ repo, ref }),
     };
 
     var aw = try std.Io.Writer.Allocating.initCapacity(allocator, 4096);
@@ -1940,7 +1939,7 @@ fn fetchLatestCommitSha(
     switch (platform) {
         .github => {
             if (environ.get("GITHUB_TOKEN")) |token| {
-                const auth_value = try std.fmt.allocPrint(allocator, "Bearer {s}", .{token});
+                const auth_value = try allocator.print("Bearer {s}", .{token});
                 authorization = .{ .override = auth_value };
             } else {
                 authorization = .default;
@@ -1965,7 +1964,7 @@ fn fetchLatestCommitSha(
         .codeberg => "Codeberg",
     };
 
-    const status_code = @intFromEnum(result.status);
+    const status_code = @backingInt(result.status);
     if (status_code >= 400) {
         const json_bytes = aw.toOwnedSlice() catch "";
         defer if (json_bytes.len > 0) allocator.free(json_bytes);
@@ -2035,24 +2034,21 @@ fn fetchFile(
     sha: []const u8,
     path: []const u8,
 ) !File {
-    const name = try std.fmt.allocPrint(allocator, "files/{s}/{s}/{s}/{s}", .{ repo, path, sha[0..1], sha[1..] });
+    const name = try allocator.print("files/{s}/{s}/{s}/{s}", .{ repo, path, sha[0..1], sha[1..] });
     if (cache_dir.readFileAlloc(io, name, allocator, .limited(max_file_bytes)) catch null) |data| {
         return .{ .name = name, .data = data };
     }
 
     const url = switch (platform) {
-        .github => try std.fmt.allocPrint(
-            allocator,
+        .github => try allocator.print(
             "https://raw.githubusercontent.com/{s}/{s}/{s}",
             .{ repo, sha, path },
         ),
-        .gitlab => try std.fmt.allocPrint(
-            allocator,
+        .gitlab => try allocator.print(
             "https://gitlab.com/{s}/-/raw/{s}/{s}",
             .{ repo, sha, path },
         ),
-        .codeberg => try std.fmt.allocPrint(
-            allocator,
+        .codeberg => try allocator.print(
             "https://codeberg.org/{s}/raw/commit/{s}/{s}",
             .{ repo, sha, path },
         ),
@@ -2064,7 +2060,7 @@ fn fetchFile(
         .response_writer = &aw.writer,
     });
 
-    const status_code = @intFromEnum(result.status);
+    const status_code = @backingInt(result.status);
     if (status_code >= 400) {
         std.log.err("Failed to fetch file from {s}: HTTP {d} ({s})", .{
             url,
@@ -2075,7 +2071,7 @@ fn fetchFile(
     }
 
     const data = try aw.toOwnedSlice();
-    if (std.fs.path.dirnamePosix(name)) |dir| {
+    if (std.Io.Dir.path.dirnamePosix(name)) |dir| {
         try cache_dir.createDirPath(io, dir);
     }
     try cache_dir.writeFile(io, .{ .sub_path = name, .data = data });
@@ -2227,7 +2223,7 @@ const OutsideLines = struct {
                     continue;
                 }
             }
-            if (std.mem.indexOfNone(u8, line, line_whitespace) != null) return line;
+            if (std.mem.findNone(u8, line, line_whitespace) != null) return line;
         }
         return null;
     }
@@ -2552,12 +2548,12 @@ const IndentSteps = struct {
     }
 };
 
-const IndentStepSizes = std.bit_set.IntegerBitSet(64);
+const IndentStepSizes = std.bit_set.Integer(64);
 
 /// The sizes of the steps `bytes` indents by. Four spaces a level gives
 /// steps of four, and tabs give steps of one.
 fn indentStepSizes(bytes: []const u8) IndentStepSizes {
-    var sizes = IndentStepSizes.initEmpty();
+    var sizes: IndentStepSizes = .empty;
     var steps = IndentSteps.init(bytes);
     while (steps.next()) |step| {
         if (step < IndentStepSizes.bit_length) sizes.set(step);
@@ -2615,11 +2611,11 @@ test "destination evidence excludes directives and complete slices, including ne
     const slices = "  // copyv: indent on\n" ++
         "// copyv: " ++ url ++ " begin\n" ++
         "// copyv: " ++ url ++ " indent 4 freeze\n" ++
-        ("\tfrozen();\n" ** 12) ++ "// copyv: end\n" ++
-        ("\ttracked();\n" ** 12) ++ "// copyv: end\n" ++
+        repeat("\tfrozen();\n", 12) ++ "// copyv: end\n" ++
+        repeat("\ttracked();\n", 12) ++ "// copyv: end\n" ++
         "  // copyv: " ++ url ++ " get freeze\n";
     const flat = "flat();\r\n \t\r\n";
-    const local = "root();\n    nested();\n" ** 6;
+    const local = repeat("root();\n    nested();\n", 6);
     try std.testing.expectEqual(@as(?usize, null), detectOutsideIndent(fc, slices ++ flat).width);
     for ([_][]const u8{ slices ++ local, local ++ slices }) |bytes| {
         const outside = detectOutsideIndent(fc, bytes);
@@ -2629,7 +2625,7 @@ test "destination evidence excludes directives and complete slices, including ne
     // Shifts across a slice are not evidence, and without evidence there is
     // no style to convert to: not even the file type default.
     const gap = "root();\n" ++ slices ++ "    nested();\n";
-    for ([_][]const u8{ gap ** 4, ("flat();\n" ** 1000) ++ "    one();\n" }) |bytes| {
+    for ([_][]const u8{ repeat(gap, 4), repeat("flat();\n", 1000) ++ "    one();\n" }) |bytes| {
         const outside = detectOutsideIndent(fc, bytes);
         try std.testing.expectEqual(@as(?u8, null), outside.char);
         try std.testing.expectEqual(@as(?usize, null), outside.width);
@@ -2660,8 +2656,8 @@ test "get and track follow each source's style and merge local edits across an u
     };
 
     const head = ShaCacheKey{ .platform = .github, .repo = "example/repo", .ref = "HEAD" };
-    const old_sha = "1" ** 40;
-    const new_sha = "2" ** 40;
+    const old_sha = "1234567890123456789012345678901234567890";
+    const new_sha = "2234567890223456789022345678902234567890";
     const url = "https://github.com/example/repo/blob/";
     const cache = "files/example/repo/";
     const base = "function f() {\n  start();\n  if (x) {\n    work();\n  }\n  if (y) {\n    finish();\n  }\n}\n";
@@ -2723,8 +2719,8 @@ test "get and track follow each source's style and merge local edits across an u
     // A new commit that does not touch the slice leaves the body as it is. One
     // that does must not conflict on every line the earlier copyv reindented,
     // with or without a local edit.
-    const untouched_sha = "3" ** 40;
-    const renamed_sha = "4" ** 40;
+    const untouched_sha = "3234567890323456789032345678903234567890";
+    const renamed_sha = "4234567890423456789042345678904234567890";
     const renamed = try std.mem.replaceOwned(u8, std.testing.allocator, incoming, "start();", "begin();");
     defer std.testing.allocator.free(renamed);
     try tmp.dir.createDirPath(io, cache ++ "f.js/3");
@@ -2811,16 +2807,17 @@ test "a migration brings slices up to date, and an update merges into a copy in 
     };
 
     const head = ShaCacheKey{ .platform = .github, .repo = "example/repo", .ref = "HEAD" };
-    const pinned_sha = "1" ** 40;
-    const changed_sha = "2" ** 40;
-    const unchanged_sha = "3" ** 40;
+    const pinned_sha = "1234567890123456789012345678901234567890";
+    const changed_sha = "2234567890223456789022345678902234567890";
+    const unchanged_sha = "3234567890323456789032345678903234567890";
     const url = "https://github.com/example/repo/blob/";
     const cache = "files/example/repo/";
     const source = "function f() {\n    start();\n    if (x) {\n        work();\n    }\n    if (y) {\n        done();\n    }\n}\n";
     const changed = "function f() {\n    begin();\n    if (x) {\n        work();\n    }\n    if (y) {\n        done();\n    }\n}\n";
     // The file shows its four-space style, though its first function alone
     // would not.
-    const small = "function g() {\n    one();\n    two();\n}\n" ++ ("function h() {\n    if (a) {\n        b();\n    }\n}\n" ** 3);
+    const nested_function = "function h() {\n    if (a) {\n        b();\n    }\n}\n";
+    const small = "function g() {\n    one();\n    two();\n}\n" ++ nested_function ++ nested_function ++ nested_function;
     const pair = "function f() {\n    a();\n    b();\n    c();\n}\n\nfunction g() {\n    tail();\n}\n";
     const pair_changed = "function f() {\n    a();\n    b();\n    c();\n}\n\nfunction g() {\n    end();\n}\n";
     inline for (
@@ -2942,8 +2939,8 @@ test "an indent policy chooses between the file's style, the slice's own and the
     };
 
     const head = ShaCacheKey{ .platform = .github, .repo = "example/repo", .ref = "HEAD" };
-    const pinned_sha = "1" ** 40;
-    const changed_sha = "2" ** 40;
+    const pinned_sha = "1234567890123456789012345678901234567890";
+    const changed_sha = "2234567890223456789022345678902234567890";
     const cache = "files/example/repo/f.js/";
     const four = "function f() {\n    start();\n    if (x) {\n        work();\n    }\n    if (y) {\n        done();\n    }\n}\n";
     const four_changed = "function f() {\n    begin();\n    if (x) {\n        work();\n    }\n    if (y) {\n        done();\n    }\n}\n";
@@ -2960,7 +2957,8 @@ test "an indent policy chooses between the file's style, the slice's own and the
     const tabbed = "function f() {\n\tstart();\n\tif (x) {\n\t\twork();\n\t}\n\tif (y) {\n\t\tdone();\n\t}\n}\n";
     const tabbed_edited = "function f() {\n\tstart();\n\tif (x) {\n\t\twork(local);\n\t}\n\tif (y) {\n\t\tdone();\n\t}\n}\n";
     // Enough lines outside any slice to show the file's two-space style.
-    const two_space_file = "function h() {\n  if (a) {\n    b();\n  }\n}\n" ** 3;
+    const two_space_function = "function h() {\n  if (a) {\n    b();\n  }\n}\n";
+    const two_space_file = two_space_function ++ two_space_function ++ two_space_function;
     const pinned = "// copyv: https://github.com/example/repo/blob/" ++ pinned_sha ++ "/f.js";
     const changed = "// copyv: https://github.com/example/repo/blob/" ++ changed_sha ++ "/f.js";
     const end = "// copyv: end\n";
@@ -3105,7 +3103,7 @@ test "migration preserves local edits and the bytes surrounding a tag" {
         .migrate = true,
     };
 
-    const sha = "1" ** 40;
+    const sha = "1234567890123456789012345678901234567890";
     const github = "https://github.com/org/repo/blob/" ++ sha ++ "/src";
     const codeberg = "https://codeberg.org/org/repo/src/commit/" ++ sha ++ "/src#L1-L4";
     const gitlab = "https://gitlab.com/org/repo/-/blob/" ++ sha ++ "/src#L1-1";
@@ -3221,7 +3219,7 @@ fn recordedMigrationVersion(io: std.Io, allocator: std.mem.Allocator, repo_root:
 
 fn writeMigrationVersion(io: std.Io, repo_root: std.Io.Dir) !void {
     var buffer: [20]u8 = undefined;
-    const version = std.fmt.bufPrint(&buffer, "{d}\n", .{migration_version}) catch unreachable;
+    const version = std.mem.print(&buffer, "{d}\n", .{migration_version}) catch unreachable;
     try repo_root.writeFile(io, .{ .sub_path = migration_version_file, .data = version });
 }
 
@@ -3357,7 +3355,7 @@ pub fn main(init: std.process.Init) !void {
             const enable = is_platform;
             if (enable) current_filter = &whitelist;
 
-            const host = if (std.mem.indexOf(u8, arg, "=")) |eq_idx|
+            const host = if (std.mem.find(u8, arg, "=")) |eq_idx|
                 arg[eq_idx + 1 ..]
             else
                 arg_it.next() orelse fatal("{s} requires a value", .{arg});
@@ -3389,7 +3387,7 @@ pub fn main(init: std.process.Init) !void {
             update_mode = .changed_or_moved;
         } else if (is_reindent or is_indent) {
             const name = if (is_reindent) "--reindent" else "--indent";
-            const value = if (std.mem.indexOf(u8, arg, "=")) |eq_idx|
+            const value = if (std.mem.find(u8, arg, "=")) |eq_idx|
                 arg[eq_idx + 1 ..]
             else
                 arg_it.next() orelse fatal("{s} requires a value: " ++ indent_setting_values, .{name});

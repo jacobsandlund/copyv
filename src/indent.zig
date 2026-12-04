@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("testing.zig").repeat;
 
 pub const DebugIndent = enum { off, basic, verbose };
 pub const FileTypeIndentDefault = struct { width: u8, char: u8 };
@@ -66,7 +67,7 @@ const minimum_detected_shift_count = 3;
 pub const common_space_widths = [_]usize{ 2, 4, 8 };
 
 fn isCommonSpaceWidth(width: usize) bool {
-    return std.mem.indexOfScalar(usize, &common_space_widths, width) != null;
+    return std.mem.findScalar(usize, &common_space_widths, width) != null;
 }
 const line_whitespace = " \t\r";
 
@@ -155,7 +156,7 @@ fn detectChar(context: Context, indent: *Indent, input: anytype) bool {
     var lines = input;
     const found: ?u8 = while (lines.next()) |line| : (i += 1) {
         if (i >= max_lines_to_check) break null;
-        if (std.mem.indexOfNone(u8, line, line_whitespace) == null) continue;
+        if (std.mem.findNone(u8, line, line_whitespace) == null) continue;
         if (std.mem.startsWith(u8, line, " ")) {
             spaces_count += 1;
             if (spaces_count >= indent_char_count_threshold) {
@@ -198,7 +199,7 @@ fn detectStart(context: Context, indent: *Indent, bytes: []const u8) void {
     var i: usize = 0;
     while (lines.next()) |line| : (i += 1) {
         if (i >= max_lines_to_check) break;
-        if (std.mem.indexOfNone(u8, line, line_whitespace)) |index| {
+        if (std.mem.findNone(u8, line, line_whitespace)) |index| {
             indent.start_chars = line[0..index];
             indent.start_width = getIndentStart(indent.start_chars, indent.width.?);
             break;
@@ -233,7 +234,7 @@ fn detectWidth(context: Context, indent: *Indent, input: anytype) bool {
         const threshold_width = while (lines.next()) |line| : (i += 1) {
             if (i >= max_lines_to_check) break null;
             if (lines.discontinuity) last_indent = null;
-            if (std.mem.indexOfNone(u8, line, line_whitespace)) |index| {
+            if (std.mem.findNone(u8, line, line_whitespace)) |index| {
                 if (last_indent != null and index != last_indent.?) {
                     const shift = @as(isize, @intCast(index)) - @as(isize, @intCast(last_indent.?));
                     if (last_content[0] != '*' and last_content[0] != '-' and
@@ -399,10 +400,10 @@ pub fn match(
         line_number += 1;
         const has_return = full_line.len > 0 and full_line[full_line.len - 1] == '\r';
         const line = full_line[0 .. full_line.len - @intFromBool(has_return)];
-        const line_start = std.mem.indexOfNone(u8, line, line_whitespace) orelse line.len;
+        const line_start = std.mem.findNone(u8, line, line_whitespace) orelse line.len;
         const line_width = std.mem.count(u8, line[0..line_start], "\t") * current_width +
             std.mem.count(u8, line[0..line_start], " ");
-        const use_simple = simple and (current_char != ' ' or std.mem.indexOfScalar(u8, line[0..line_start], '\t') == null);
+        const use_simple = simple and (current_char != ' ' or std.mem.findScalar(u8, line[0..line_start], '\t') == null);
         var output_indent: usize = line_width;
         if (use_prefixes and std.mem.startsWith(u8, line, current.start_chars)) {
             if (line.len > 0) try output.appendSlice(allocator, desired.start_chars);
@@ -479,16 +480,16 @@ pub fn formatLineRanges(allocator: std.mem.Allocator, line_numbers: []const usiz
                 remaining += 1;
                 i = k + 1;
             }
-            try out.appendSlice(allocator, std.fmt.bufPrint(&buffer, ", and {d} more", .{remaining}) catch unreachable);
+            try out.appendSlice(allocator, std.mem.print(&buffer, ", and {d} more", .{remaining}) catch unreachable);
             break;
         }
         if (ranges > 0) try out.appendSlice(allocator, ", ");
         const start = line_numbers[i] + offset;
         const end = line_numbers[j] + offset;
         const piece = if (start == end)
-            std.fmt.bufPrint(&buffer, "{d}", .{start}) catch unreachable
+            std.mem.print(&buffer, "{d}", .{start}) catch unreachable
         else
-            std.fmt.bufPrint(&buffer, "{d}-{d}", .{ start, end }) catch unreachable;
+            std.mem.print(&buffer, "{d}-{d}", .{ start, end }) catch unreachable;
         try out.appendSlice(allocator, piece);
         ranges += 1;
         i = j + 1;
@@ -601,13 +602,13 @@ test "spaces and tabs convert with remainders" {
 
 test "char threshold beats later majority" {
     var indent: Indent = .{};
-    detect(.{ .file_type = .{ .width = 4, .char = ' ' } }, &indent, ("  a\n" ** 10) ++ ("\tb\n" ** 20));
+    detect(.{ .file_type = .{ .width = 4, .char = ' ' } }, &indent, repeat("  a\n", 10) ++ repeat("\tb\n", 20));
     try std.testing.expectEqual(' ', indent.char.?);
 }
 
 test "width threshold wins over file type default" {
     var indent: Indent = .{};
-    detect(.{ .file_type = .{ .width = 4, .char = ' ' } }, &indent, "r\n   a\n" ** 6);
+    detect(.{ .file_type = .{ .width = 4, .char = ' ' } }, &indent, repeat("r\n   a\n", 6));
     try std.testing.expectEqual(3, indent.width.?);
 }
 
@@ -621,13 +622,13 @@ test "width tie uses deindents only with repeated evidence" {
     try std.testing.expectEqual(4, strong.width.?);
 
     var weak: Indent = .{};
-    detect(.{ .file_type = .{ .width = 8, .char = ' ' } }, &weak, "a\n  b\n      c\n" ** 3);
+    detect(.{ .file_type = .{ .width = 8, .char = ' ' } }, &weak, repeat("a\n  b\n      c\n", 3));
     try std.testing.expectEqual(8, weak.width.?);
 }
 
 test "detection stops at max_lines_to_check" {
     var indent: Indent = .{};
-    detect(.{ .file_type = .{ .width = 4, .char = ' ' } }, &indent, ("x\n" ** max_lines_to_check) ++ ("r\n   a\n" ** 6));
+    detect(.{ .file_type = .{ .width = 4, .char = ' ' } }, &indent, repeat("x\n", max_lines_to_check) ++ repeat("r\n   a\n", 6));
     try std.testing.expectEqual(' ', indent.char.?);
     try std.testing.expectEqual(4, indent.width.?);
 }
@@ -644,7 +645,7 @@ test "short slice inherits width evidence from the rest of the file" {
         "    return x ||\n" ++
         "        y;\n" ++
         "}\n";
-    const offset = std.mem.indexOf(u8, file, "function target").?;
+    const offset = std.mem.find(u8, file, "function target").?;
     var slice_only: Indent = .{};
     detect(.{ .file_type = .{ .width = 2, .char = ' ' } }, &slice_only, file[offset..]);
     try std.testing.expectEqual(2, slice_only.width.?);
@@ -665,11 +666,11 @@ test "incoming revision uses the previous style only for inconclusive evidence" 
     try std.testing.expectEqual(2, sparse.width.?);
 
     var changed = Indent{};
-    detect(context, &changed, "root\n    nested\n" ** 6);
+    detect(context, &changed, repeat("root\n    nested\n", 6));
     try std.testing.expectEqual(4, changed.width.?);
 
     var tabs = Indent{};
-    detect(context, &tabs, "\troot\n\t\tnested\n" ** 4);
+    detect(context, &tabs, repeat("\troot\n\t\tnested\n", 4));
     try std.testing.expectEqual('\t', tabs.char.?);
     try std.testing.expectEqual(4, tabs.start_width.?);
 
@@ -682,27 +683,27 @@ test "incoming revision uses the previous style only for inconclusive evidence" 
 
 test "an uncommon width needs more evidence than a common one" {
     const context = Context{ .file_type = .{ .width = 2, .char = ' ' } };
-    const few_fours = detectConclusiveStyleOfText(context, "root\n    nested\n" ** 4);
+    const few_fours = detectConclusiveStyleOfText(context, repeat("root\n    nested\n", 4));
     try std.testing.expectEqual(@as(?usize, 4), few_fours.width);
-    const few_threes = detectConclusiveStyleOfText(context, "root\n   nested\n" ** 5);
+    const few_threes = detectConclusiveStyleOfText(context, repeat("root\n   nested\n", 5));
     try std.testing.expectEqual(@as(?usize, null), few_threes.width);
-    const many_threes = detectConclusiveStyleOfText(context, "root\n   nested\n" ** 6);
+    const many_threes = detectConclusiveStyleOfText(context, repeat("root\n   nested\n", 6));
     try std.testing.expectEqual(@as(?usize, 3), many_threes.width);
 }
 
 test "conclusive style reports only what the lines establish" {
     const context: Context = .{ .file_type = .{ .width = 2, .char = ' ' } };
-    const spaced = detectConclusiveStyle(context, WrappingLines.init("root\n    nested\n" ** 4, 0));
+    const spaced = detectConclusiveStyle(context, WrappingLines.init(repeat("root\n    nested\n", 4), 0));
     try std.testing.expectEqual(' ', spaced.char.?);
     try std.testing.expectEqual(4, spaced.width.?);
 
-    const tabbed = detectConclusiveStyle(context, WrappingLines.init("root\n\tnested\n" ** 4, 0));
+    const tabbed = detectConclusiveStyle(context, WrappingLines.init(repeat("root\n\tnested\n", 4), 0));
     try std.testing.expectEqual('\t', tabbed.char.?);
     try std.testing.expectEqual(@as(?usize, null), tabbed.width);
 
     // Neither a stray indented line nor a run of comment continuations shows
     // how the file indents.
-    for ([_][]const u8{ "root\nroot\n    nested\n", "/*\n" ++ (" * text\n" ** 12) ++ " */\nroot\n" }) |bytes| {
+    for ([_][]const u8{ "root\nroot\n    nested\n", "/*\n" ++ repeat(" * text\n", 12) ++ " */\nroot\n" }) |bytes| {
         const unknown = detectConclusiveStyle(context, WrappingLines.init(bytes, 0));
         try std.testing.expectEqual(@as(?u8, null), unknown.char);
         try std.testing.expectEqual(@as(?usize, null), unknown.width);
@@ -711,8 +712,8 @@ test "conclusive style reports only what the lines establish" {
 
 test "slice start width comes from the slice, not the file" {
     const file = "class A {\n    method() {\n        body;\n    }\n}\n";
-    const offset = std.mem.indexOf(u8, file, "    method").?;
-    const end = std.mem.indexOf(u8, file, "\n}").? + 1;
+    const offset = std.mem.find(u8, file, "    method").?;
+    const end = std.mem.find(u8, file, "\n}").? + 1;
     var indent: Indent = .{};
     detectInFile(.{ .file_type = .{ .width = 2, .char = ' ' } }, &indent, file, file[offset..end]);
     try std.testing.expectEqual(4, indent.start_width.?);
@@ -727,8 +728,8 @@ test "wrap seam between file end and file start is not counted as a shift" {
 }
 
 test "slice with strong evidence wins over a differently indented file" {
-    const head = "r\n  a\n" ** 8;
-    const slice = "r\n    a\n" ** 6;
+    const head = repeat("r\n  a\n", 8);
+    const slice = repeat("r\n    a\n", 6);
     const file = head ++ slice;
     var indent: Indent = .{};
     detectInFile(.{ .file_type = .{ .width = 2, .char = ' ' } }, &indent, file, file[head.len..]);
@@ -736,7 +737,7 @@ test "slice with strong evidence wins over a differently indented file" {
 }
 
 test "slice char falls back to surrounding file evidence" {
-    const head = "r\n\ta\n" ** 5;
+    const head = repeat("r\n\ta\n", 5);
     const file = head ++ "flat\n\tb\n";
     var indent: Indent = .{};
     detectInFile(.{ .file_type = .{ .width = 8, .char = ' ' } }, &indent, file, file[head.len..]);

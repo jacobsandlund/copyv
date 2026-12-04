@@ -4,10 +4,12 @@ Version control for copy paste! `copyv` will keep copy-pasted code up to date wi
 
 ## Installation
 
+The minimum Zig version is 0.17.0. If you use mise, run `mise install` after cloning to install the pinned toolchain.
+
 ```sh
 git clone git@github.com:jacobsandlund/copyv.git # or use https
 cd copyv
-zig build -Doptimize=ReleaseFast
+zig build --release=fast
 cp zig-out/bin/copyv ~/.local/bin # or somewhere on your PATH
 ```
 
