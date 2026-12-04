@@ -54,14 +54,17 @@ destination's style only where the lines outside its slices clearly show one:
 enough indented lines to tell tabs from spaces and, for spaces, a repeated
 indent width. Otherwise each slice keeps its own source's style, including
 later upstream reindents, rather than being converted to a guess. In both
-cases the opening tag sets where the slice starts. To choose a style explicitly,
-add e.g. `indent 4` (four spaces) or `indent tabs` after the URL, or put it on
-a separate copyv directive to apply it to subsequent slices.
+cases the opening tag sets where the slice starts.
 
 When detecting a space width, copyv counts increases in indentation between
-lines. Widths of 2, 4, and 8 can qualify with three increases and win
+lines. Widths of 2, 4, and 8, and the usual width for the file's type where
+that is another (3 for Ada), can qualify with three increases and win
 immediately at six. Other widths need 32 increases of the same size, since
 repeated alignment under a long expression can look like nesting.
+
+To choose a style explicitly, add e.g. `indent 4` (four spaces) or `indent tabs`
+after the URL, or put it on a separate copyv directive to apply it to
+subsequent slices.
 
 Two more settings choose where the style comes from instead of naming it.
 `indent theirs` always keeps the source's style. `indent ours` uses the file's

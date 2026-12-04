@@ -94,7 +94,10 @@ const GlobalContext = struct {
     use_gitignore: bool,
     update_mode: UpdateMode,
     force_eol: ?Eol = null,
-    /// Explicit --migrate enables recognition of historical slice bodies.
+    /// Bring existing slices up to date with the current version of copyv and
+    /// do nothing else: no slice is moved to a newer version. Unlike a
+    /// reindent, which works on existing slices in the same way, it also
+    /// recognizes bodies written by historical versions of copyv.
     migrate: bool = false,
     /// The indent setting to give every existing slice visited, in place of
     /// whatever its tag says.
@@ -1058,7 +1061,7 @@ fn updateSlice(
 
     // A migration needs the base a slice was copied from and nothing newer,
     // so it reaches frozen slices too. Only slices that have a body qualify.
-    const pinned_only = migration != null or ctx.reindent != null;
+    const pinned_only = ctx.migrate or ctx.reindent != null;
     const reindent_slice = pinned_only and (indent.enabled or ctx.force_eol != null) and ref.len == 40 and
         (action == .track or action == .check_freeze);
     if (!platform_enabled or (!reindent_slice and (action == .check_freeze or pinned_only))) {

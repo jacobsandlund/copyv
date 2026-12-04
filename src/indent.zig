@@ -64,12 +64,32 @@ const max_indent_width = 16;
 const minimum_detected_shift_count = 3;
 
 /// The space widths nearly all code is indented with. Any other width has to
-/// show more evidence before it is believed.
+/// show more evidence before it is believed, unless it is the default of the
+/// file's type.
 pub const common_space_widths = [_]usize{ 2, 4, 8 };
 
-fn isCommonSpaceWidth(width: usize) bool {
-    return std.mem.findScalar(usize, &common_space_widths, width) != null;
-}
+/// The widths believed on ordinary evidence: the common ones, and the file
+/// type's default where that is another, such as the three spaces of Ada.
+const ExpectedWidths = struct {
+    buffer: [common_space_widths.len + 1]usize,
+    len: usize,
+
+    fn init(file_type: FileTypeIndentDefault) ExpectedWidths {
+        const is_common = std.mem.findScalar(usize, &common_space_widths, file_type.width) != null;
+        return .{
+            .buffer = common_space_widths ++ [_]usize{file_type.width},
+            .len = common_space_widths.len + @intFromBool(!is_common),
+        };
+    }
+
+    fn items(self: *const ExpectedWidths) []const usize {
+        return self.buffer[0..self.len];
+    }
+
+    fn contains(self: *const ExpectedWidths, width: usize) bool {
+        return std.mem.findScalar(usize, self.items(), width) != null;
+    }
+};
 const line_whitespace = " \t\r";
 
 pub fn getIndentStart(whitespace: []const u8, width: usize) usize {
@@ -224,6 +244,7 @@ fn detectWidth(context: Context, indent: *Indent, input: anytype) bool {
     var i: usize = 0;
     const previous = context.previous_style orelse Indent{};
     const fallback_width = if (previous.char == indent.char) previous.width.? else context.file_type.width;
+    const expected_widths = ExpectedWidths.init(context.file_type);
     if (indent.char.? == '\t') {
         indent.width = fallback_width;
         reason = .tab_default;
@@ -252,7 +273,7 @@ fn detectWidth(context: Context, indent: *Indent, input: anytype) bool {
                                     context.name, context.line_number, if (shift > 0) "+" else "-", magnitude, line,
                                 });
                             }
-                            const threshold: usize = if (isCommonSpaceWidth(magnitude)) common_width_threshold else uncommon_width_threshold;
+                            const threshold: usize = if (expected_widths.contains(magnitude)) common_width_threshold else uncommon_width_threshold;
                             if (indent_counts[magnitude] >= threshold) {
                                 reason = .threshold;
                                 break magnitude;
@@ -270,8 +291,8 @@ fn detectWidth(context: Context, indent: *Indent, input: anytype) bool {
             var best_count: usize = 0;
             var tie = false;
             // Uncommon shifts below their threshold are often alignment.
-            // They provide no evidence for or against a common indent width.
-            for (common_space_widths) |shift| {
+            // They provide no evidence for or against an expected indent width.
+            for (expected_widths.items()) |shift| {
                 const count = indent_counts[shift];
                 if (count == best_count and count > 0) tie = true;
                 if (count > best_count) {
@@ -287,7 +308,7 @@ fn detectWidth(context: Context, indent: *Indent, input: anytype) bool {
             if (tie) {
                 var deindent_best: usize = 0;
                 var deindent_count: usize = 0;
-                for (common_space_widths) |shift| {
+                for (expected_widths.items()) |shift| {
                     if (indent_counts[shift] != best_count) continue;
                     const count = deindent_counts[shift];
                     if (count > deindent_count) {
@@ -695,6 +716,21 @@ test "an uncommon width needs more evidence than a common one" {
             try std.testing.expectEqual(@as(?usize, 4), detectConclusiveStyleOfText(context, mixed).width);
         }
     }
+}
+
+test "a file type's default width needs no more evidence than a common one" {
+    const ada = Context{ .file_type = .{ .width = 3, .char = ' ' } };
+    const c = Context{ .file_type = .{ .width = 2, .char = ' ' } };
+    const few_threes = repeat("root\n   nested\n", 4);
+    try std.testing.expectEqual(@as(?usize, 3), detectConclusiveStyleOfText(ada, few_threes).width);
+    try std.testing.expectEqual(@as(?usize, null), detectConclusiveStyleOfText(c, few_threes).width);
+
+    // GNAT style nests by three and continues a statement by two.
+    const gnat = repeat("begin\n   Call\n     (Argument);\n   Other;\nend;\n", 8);
+    try std.testing.expectEqual(@as(?usize, 3), detectConclusiveStyleOfText(ada, gnat).width);
+
+    const few_twos = repeat("root\n  nested\n", 4);
+    try std.testing.expectEqual(@as(?usize, 2), detectConclusiveStyleOfText(ada, few_twos).width);
 }
 
 test "conclusive style reports only what the lines establish" {
