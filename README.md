@@ -188,6 +188,28 @@ run `copyv --freeze`, then add the other URLs and run copyv normally.
 For pending tags that say `gf` or `get freeze`, remove that command and run
 `copyv --freeze`.
 
+To track upstream without copying any code, add `sha-only` after the URL of a
+file, a directory or a whole repository:
+
+```zig
+// copyv: https://github.com/ghostty-org/ghostty/tree/main/src/benchmark sha-only
+```
+
+This tag is a single line with no slice and no `end`. The first run replaces
+the branch with its current commit, and a repository URL with no branch gets
+the latest commit. After that, copyv moves the tag to the latest commit on the
+default branch only when the file or directory has changed since the commit on
+the tag. For a whole repository, any new commit counts. If the path no longer
+exists upstream, copyv warns and leaves the tag as it is.
+
+Use `sha-only freeze` to keep the tag at its commit. `copyv --freeze` pins
+pending `sha-only` tags and adds `freeze` to them, while `--pinned`,
+`--migrate` and `--reindent` leave all `sha-only` tags alone. The tag takes no
+line numbers and no `indent` setting.
+
+Checking a GitHub path can take several API requests. Set `GITHUB_TOKEN` to
+raise GitHub's rate limit if you track many of them.
+
 In the Neovim example, a regular update merges in the latest changes, including [commit `286628d`](https://github.com/nvim-telescope/telescope.nvim/commit/286628d9f2056cc71d3f3871b5ca4f3209de0dbf) which adds a missing `<leader>`, and updates the SHA:
 
 ```diff

@@ -10,6 +10,17 @@ const Action = enum {
     track,
     get,
     check_freeze,
+    sha_only,
+    frozen_sha_only,
+
+    /// Whether the tag opens a slice, whose body runs through an `end` tag.
+    /// The other tags are a single line.
+    fn opensSlice(action: Action) bool {
+        return switch (action) {
+            .track, .check_freeze => true,
+            .get, .sha_only, .frozen_sha_only => false,
+        };
+    }
 };
 
 const Platform = enum {
@@ -117,7 +128,25 @@ const GlobalContext = struct {
     unmigrated: *usize,
 };
 
-const ShaCacheKey = struct { platform: Platform, repo: []const u8, ref: []const u8 };
+const ShaQuery = enum {
+    /// The commit that `ref` names.
+    commit,
+    /// The last commit, up to `ref`, that changed `path`.
+    last_change,
+    /// `ref` itself, once the host confirms that it has the file or the
+    /// directory at `path`.
+    file_exists,
+    directory_exists,
+};
+
+const ShaCacheKey = struct {
+    query: ShaQuery = .commit,
+    platform: Platform,
+    repo: []const u8,
+    ref: []const u8,
+    /// Unused by a `commit` query.
+    path: []const u8 = "",
+};
 const ShaCache = std.HashMap(ShaCacheKey, []const u8, struct {
     pub fn hash(self: @This(), key: ShaCacheKey) u64 {
         _ = self;
@@ -129,11 +158,11 @@ const ShaCache = std.HashMap(ShaCacheKey, []const u8, struct {
 
     pub fn eql(self: @This(), a: ShaCacheKey, b: ShaCacheKey) bool {
         _ = self;
-        return a.platform == b.platform and
-            a.repo.len == b.repo.len and
-            a.ref.len == b.ref.len and
+        return a.query == b.query and
+            a.platform == b.platform and
             std.mem.eql(u8, a.repo, b.repo) and
-            std.mem.eql(u8, a.ref, b.ref);
+            std.mem.eql(u8, a.ref, b.ref) and
+            std.mem.eql(u8, a.path, b.path);
     }
 }, std.hash_map.default_max_load_percentage);
 
@@ -708,7 +737,7 @@ fn skipSliceUntouched(
     current_line: []const u8,
     indent: Indent,
 ) !SliceStatus {
-    if (action == .track or action == .check_freeze) {
+    if (action.opensSlice()) {
         const current_start = current_line.ptr - lines.buffer.ptr;
         const end_line = skipToEndLine(
             fc,
@@ -871,14 +900,33 @@ fn parseAction(command: []const u8, action: *?Action) error{ConflictingActions}!
         .track
     else if (std.mem.eql(u8, command, "freeze"))
         .check_freeze
+    else if (std.mem.eql(u8, command, "sha-only"))
+        .sha_only
     else if (std.mem.startsWith(u8, "get", command))
         .get
     else
         return false;
-    if (action.*) |previous| {
-        if ((previous == .get) != (next == .get)) return error.ConflictingActions;
-    }
-    if (action.* != .check_freeze) action.* = next;
+    const previous = action.* orelse next;
+    action.* = switch (previous) {
+        .get => switch (next) {
+            .get => .get,
+            else => return error.ConflictingActions,
+        },
+        .track => switch (next) {
+            .track, .check_freeze => next,
+            else => return error.ConflictingActions,
+        },
+        .check_freeze => switch (next) {
+            .track, .check_freeze => .check_freeze,
+            .sha_only => .frozen_sha_only,
+            else => return error.ConflictingActions,
+        },
+        .sha_only, .frozen_sha_only => switch (next) {
+            .sha_only => previous,
+            .check_freeze => .frozen_sha_only,
+            else => return error.ConflictingActions,
+        },
+    };
     return true;
 }
 
@@ -894,6 +942,17 @@ test "a tag is a get, a begin or a freeze, and a get is neither of the others" {
     try std.testing.expect(try parseAction("begin", &action));
     try std.testing.expectEqual(Action.check_freeze, action.?);
     try std.testing.expectError(error.ConflictingActions, parseAction("get", &action));
+
+    for ([_][2][]const u8{ .{ "sha-only", "freeze" }, .{ "freeze", "sha-only" } }) |commands| {
+        action = null;
+        for (commands) |command| try std.testing.expect(try parseAction(command, &action));
+        try std.testing.expectEqual(Action.frozen_sha_only, action.?);
+    }
+    action = null;
+    try std.testing.expect(try parseAction("sha-only", &action));
+    try std.testing.expectEqual(Action.sha_only, action.?);
+    try std.testing.expectError(error.ConflictingActions, parseAction("get", &action));
+    try std.testing.expectError(error.ConflictingActions, parseAction("begin", &action));
 
     action = null;
     try std.testing.expect(!try parseAction("gf", &action));
@@ -984,10 +1043,16 @@ fn parseTag(fc: *FileContext, match: Match, current_line: []const u8) ?SliceTag 
 
     var slice_action: ?Action = null;
     var states_indent = false;
+    var has_indent_command = false;
 
     while (line_args.next()) |command| {
         if (parseAction(command, &slice_action) catch
-            fatal("{s}[{d}]: A get tag cannot also be a begin or freeze tag.", .{ fc.name, fc.line_number })) continue;
+            fatal("{s}[{d}]: '{s}' conflicts with another command on the tag. Use one of get, begin, freeze, sha-only or sha-only freeze.", .{
+                fc.name,
+                fc.line_number,
+                command,
+            })) continue;
+        if (std.mem.endsWith(u8, command, "indent")) has_indent_command = true;
         if (std.mem.eql(u8, command, "indent") or std.mem.eql(u8, command, "our-indent")) {
             states_indent = true;
             handleIndentCommand(fc, &line_args, &indent);
@@ -1012,9 +1077,14 @@ fn parseTag(fc: *FileContext, match: Match, current_line: []const u8) ?SliceTag 
         }
     }
 
+    const action = slice_action orelse .get;
+    if (has_indent_command and (action == .sha_only or action == .frozen_sha_only)) {
+        fatal("{s}[{d}]: A sha-only tag copies no code, so it takes no indent command.", .{ fc.name, fc.line_number });
+    }
+
     return .{
         .url = url_with_line_numbers,
-        .action = slice_action orelse .get,
+        .action = action,
         .indent = indent,
         .states_indent = states_indent,
         .base_indent = base_indent,
@@ -1042,6 +1112,9 @@ fn updateSlice(
     if (fc.rerange_line) |target_line| {
         if (target_line != begin_line_number)
             return skipSliceUntouched(allocator, fc, action, updated_bytes, lines, current_line, tag.indent);
+    }
+    if (action == .sha_only or action == .frozen_sha_only) {
+        return updateShaOnlyTag(allocator, ctx, fc, updated_bytes, lines, match, current_line, tag);
     }
     const indent = indent: {
         if (!tag.indent.enabled) break :indent tag.indent;
@@ -1101,7 +1174,7 @@ fn updateSlice(
     const base_sha = if (ref.len == 40)
         ref
     else
-        fetchLatestCommitSha(allocator, ctx.io, ctx.environ, ctx.sha_cache, platform, repo, ref) catch |err| switch (err) {
+        fetchSha(allocator, ctx, .{ .platform = platform, .repo = repo, .ref = ref }) catch |err| switch (err) {
             FetchError.HttpError => return skipSliceAfterFetchError(
                 allocator,
                 fc,
@@ -1181,7 +1254,7 @@ fn updateSlice(
     const new_sha = if (ctx.freeze)
         base_sha
     else
-        fetchLatestCommitSha(allocator, ctx.io, ctx.environ, ctx.sha_cache, platform, repo, "HEAD") catch |err| switch (err) {
+        fetchSha(allocator, ctx, .{ .platform = platform, .repo = repo, .ref = "HEAD" }) catch |err| switch (err) {
             FetchError.HttpError => return skipSliceAfterFetchError(
                 allocator,
                 fc,
@@ -1598,7 +1671,7 @@ fn updateSlice(
                 source.host,
                 repo,
                 new_sha,
-                source.path_with_query,
+                try withoutRefType(allocator, source.path_with_query),
                 line_fragment,
                 commands,
             },
@@ -1627,6 +1700,74 @@ fn updateSlice(
     } else {
         return .updated;
     }
+}
+
+/// Rewrites the commit on a `sha-only` tag. The tag copies no code, so the
+/// rest of its line is kept as written, and nothing below it is touched.
+fn updateShaOnlyTag(
+    allocator: std.mem.Allocator,
+    ctx: GlobalContext,
+    fc: *const FileContext,
+    updated_bytes: *std.ArrayList(u8),
+    lines: *std.mem.SplitIterator(u8, .scalar),
+    match: Match,
+    current_line: []const u8,
+    tag: SliceTag,
+) !SliceStatus {
+    const source = ShaOnlySource.parse(tag.url) catch |err| switch (err) {
+        error.UnexpectedLineNumbers => fatal("{s}[{d}]: A sha-only tag tracks a whole file, directory or repository. Remove the line numbers from {s}", .{
+            fc.name,
+            fc.line_number,
+            tag.url,
+        }),
+        error.UnsupportedUrl => fatal("{s}[{d}]: Expected the URL of a file, directory or repository on a supported host, got {s}", .{
+            fc.name,
+            fc.line_number,
+            tag.url,
+        }),
+    };
+    const platform_enabled = ctx.platform_filter.isEnabled(source.platform);
+    const frozen = tag.action == .frozen_sha_only;
+    if (platform_enabled and frozen and source.pin() == null) {
+        fatal("{s}[{d}]: 'freeze' line must point to a commit SHA", .{ fc.name, fc.line_number });
+    }
+
+    const visit = if (!platform_enabled or frozen or ctx.pinned or ctx.migrate or ctx.reindent != null)
+        false
+    else
+        !ctx.freeze or source.pin() == null;
+    const new_sha = if (!visit) null else source.fetchUpdate(allocator, ctx) catch |err| switch (err) {
+        FetchError.HttpError => failed: {
+            std.log.warn("{s}[{d}]: Leaving sha-only tag untouched after fetch failure", .{ fc.name, fc.line_number });
+            break :failed null;
+        },
+        else => return err,
+    };
+    const sha = new_sha orelse {
+        try updated_bytes.appendSlice(allocator, current_line);
+        try maybeAppendNewline(allocator, updated_bytes, lines);
+        return .untouched;
+    };
+    if (source.pin()) |pin| {
+        std.log.info("{s}[{d}]: {s} changed upstream between {s} and {s}", .{
+            fc.name,
+            fc.line_number,
+            if (source.path.len > 0) source.path else source.repo,
+            pin,
+            sha,
+        });
+    }
+
+    const payload = tagPayload(match, current_line);
+    const url_start = tag.url.ptr - current_line.ptr;
+    const payload_end = payload.ptr - current_line.ptr + payload.len;
+    try updated_bytes.appendSlice(allocator, current_line[0..url_start]);
+    try updated_bytes.appendSlice(allocator, try source.urlAt(allocator, sha));
+    try updated_bytes.appendSlice(allocator, current_line[url_start + tag.url.len .. payload_end]);
+    if (ctx.freeze) try updated_bytes.appendSlice(allocator, " freeze");
+    try updated_bytes.appendSlice(allocator, current_line[payload_end..]);
+    try maybeAppendNewline(allocator, updated_bytes, lines);
+    return .updated;
 }
 
 fn appendTag(
@@ -2018,6 +2159,143 @@ const SliceSource = struct {
     }
 };
 
+/// Removes the `ref_type` parameter from the end of a GitLab URL. GitLab adds
+/// it to the URLs of branches and tags, and answers 404 when the ref it
+/// describes is replaced with a commit.
+fn withoutRefType(allocator: std.mem.Allocator, url_tail: []const u8) ![]const u8 {
+    const query_end = std.mem.findScalar(u8, url_tail, '#') orelse url_tail.len;
+    const query_start = std.mem.findScalar(u8, url_tail[0..query_end], '?') orelse return url_tail;
+    var result: std.ArrayList(u8) = .empty;
+    try result.appendSlice(allocator, url_tail[0..query_start]);
+    var separator: u8 = '?';
+    var parameters = std.mem.splitScalar(u8, url_tail[query_start + 1 .. query_end], '&');
+    while (parameters.next()) |parameter| {
+        if (std.mem.startsWith(u8, parameter, "ref_type=")) continue;
+        try result.append(allocator, separator);
+        try result.appendSlice(allocator, parameter);
+        separator = '&';
+    }
+    try result.appendSlice(allocator, url_tail[query_end..]);
+    return result.items;
+}
+
+/// What a `sha-only` tag tracks: a file, a directory, or a whole repository.
+const ShaOnlySource = struct {
+    platform: Platform,
+    repo: []const u8,
+    kind: enum { file, directory },
+    /// Null when the URL is that of the repository itself.
+    ref: ?[]const u8,
+    /// Empty when the tag tracks the whole repository.
+    path: []const u8,
+    /// The URL through the repository's name.
+    repo_url: []const u8,
+    /// What follows the ref in the URL, or the repository's name without one.
+    suffix: []const u8,
+
+    fn parse(url: []const u8) error{ UnsupportedUrl, UnexpectedLineNumbers }!ShaOnlySource {
+        const protocol = "https://";
+        const address = std.mem.cutPrefix(u8, url, protocol) orelse return error.UnsupportedUrl;
+        const address_end = std.mem.findAny(u8, address, "?#") orelse address.len;
+        const query_and_fragment = address[address_end..];
+        if (std.mem.findScalar(u8, query_and_fragment, '#')) |hash| {
+            const fragment = query_and_fragment[hash + 1 ..];
+            if (fragment.len > 1 and fragment[0] == 'L' and std.ascii.isDigit(fragment[1])) return error.UnexpectedLineNumbers;
+        }
+
+        const host_end = std.mem.findScalar(u8, address[0..address_end], '/') orelse return error.UnsupportedUrl;
+        const platform = Platform.parse(address[0..host_end]) catch return error.UnsupportedUrl;
+        const location = address[host_end + 1 .. address_end];
+        const repo_end = switch (platform) {
+            // Groups nest to any depth, so only the separator ends the name.
+            .gitlab => std.mem.find(u8, location, "/-/") orelse std.mem.trimEnd(u8, location, "/").len,
+            .github, .codeberg => end: {
+                const owner_end = std.mem.findScalar(u8, location, '/') orelse return error.UnsupportedUrl;
+                break :end std.mem.findScalarPos(u8, location, owner_end + 1, '/') orelse location.len;
+            },
+        };
+        const repo = location[0..repo_end];
+        const slash = std.mem.findScalar(u8, repo, '/') orelse return error.UnsupportedUrl;
+        if (slash == 0 or slash + 1 == repo.len) return error.UnsupportedUrl;
+
+        var source: ShaOnlySource = .{
+            .platform = platform,
+            .repo = repo,
+            .kind = .directory,
+            .ref = null,
+            .path = "",
+            .repo_url = url[0 .. protocol.len + host_end + 1 + repo_end],
+            .suffix = query_and_fragment,
+        };
+        const after_repo = location[repo_end..];
+        if (std.mem.trimStart(u8, after_repo, "/").len == 0) return source;
+
+        const markers: []const []const u8 = switch (platform) {
+            .github => &.{ "/tree/", "/blob/" },
+            .gitlab => &.{ "/-/tree/", "/-/blob/" },
+            .codeberg => &.{ "/src/branch/", "/src/commit/", "/src/tag/" },
+        };
+        const after_marker = for (markers) |marker| {
+            if (std.mem.cutPrefix(u8, after_repo, marker)) |rest| {
+                if (std.mem.endsWith(u8, marker, "/blob/")) source.kind = .file;
+                break rest;
+            }
+        } else return error.UnsupportedUrl;
+        const ref_end = std.mem.findScalar(u8, after_marker, '/') orelse after_marker.len;
+        if (ref_end == 0) return error.UnsupportedUrl;
+        source.ref = after_marker[0..ref_end];
+        source.path = std.mem.trim(u8, after_marker[ref_end..], "/");
+        source.suffix = address[address_end - (after_marker.len - ref_end) ..];
+        return source;
+    }
+
+    /// The commit the URL names. Without one, the tag is pending.
+    fn pin(source: ShaOnlySource) ?[]const u8 {
+        const ref = source.ref orelse return null;
+        return if (ref.len == 40) ref else null;
+    }
+
+    /// The commit the tag should move to, or null when it is up to date.
+    fn fetchUpdate(source: ShaOnlySource, allocator: std.mem.Allocator, ctx: GlobalContext) !?[]const u8 {
+        const ref = if (source.pin() == null) source.ref orelse "HEAD" else "HEAD";
+        const new_sha = try fetchSha(allocator, ctx, .{ .platform = source.platform, .repo = source.repo, .ref = ref });
+        if (source.pin()) |old_sha| {
+            if (std.mem.eql(u8, old_sha, new_sha)) return null;
+            if (source.path.len > 0) {
+                const new_change = try source.fetchPathSha(allocator, ctx, .last_change, new_sha);
+                const old_change = try source.fetchPathSha(allocator, ctx, .last_change, old_sha);
+                if (std.mem.eql(u8, old_change, new_change)) return null;
+            }
+        }
+        // A deletion or a move upstream is also a change, but following it
+        // would leave a dead link that never sees another one.
+        if (source.path.len > 0) {
+            _ = try source.fetchPathSha(allocator, ctx, if (source.kind == .file) .file_exists else .directory_exists, new_sha);
+        }
+        return new_sha;
+    }
+
+    fn fetchPathSha(source: ShaOnlySource, allocator: std.mem.Allocator, ctx: GlobalContext, query: ShaQuery, ref: []const u8) ![]const u8 {
+        return fetchSha(allocator, ctx, .{
+            .query = query,
+            .platform = source.platform,
+            .repo = source.repo,
+            .ref = ref,
+            .path = source.path,
+        });
+    }
+
+    fn urlAt(source: ShaOnlySource, allocator: std.mem.Allocator, sha: []const u8) ![]const u8 {
+        const marker = switch (source.platform) {
+            .github => if (source.kind == .file) "/blob/" else "/tree/",
+            .gitlab => if (source.kind == .file) "/-/blob/" else "/-/tree/",
+            .codeberg => "/src/commit/",
+        };
+        const suffix = if (source.platform == .gitlab) try withoutRefType(allocator, source.suffix) else source.suffix;
+        return std.mem.concat(allocator, u8, &.{ source.repo_url, marker, sha, suffix });
+    }
+};
+
 const SourceRange = struct {
     start: usize,
     end: usize,
@@ -2073,7 +2351,7 @@ const Rerange = struct {
             if (!mightMatchTag(line)) continue;
             const match = matchesTag(&fc, line) orelse continue;
             const tag = parseTag(&fc, match, line) orelse continue;
-            if (tag.action == .get) continue;
+            if (!tag.action.opensSlice()) continue;
             const marker_line = fc.line_number;
             _ = skipToEndLine(&fc, &lines, tag.indent);
             const source = SliceSource.parse(&fc, tag.url);
@@ -2183,36 +2461,72 @@ fn parseRange(range_str: []const u8) !GitRange {
     return .{ .start = start, .len = len };
 }
 
-fn fetchLatestCommitSha(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    environ: *const std.process.Environ.Map,
-    sha_cache: *ShaCache,
-    platform: Platform,
-    repo: []const u8,
-    ref: []const u8,
-) ![]const u8 {
-    const cache_key: ShaCacheKey = .{ .platform = platform, .repo = repo, .ref = ref };
+/// Escapes a path taken from a URL for use in an API URL's path or query. The
+/// path is already percent-encoded, but a URL's path may hold characters that
+/// mean something else in a query, such as the `+` in `c++`.
+fn escapeUrlPath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+    var escaped: std.ArrayList(u8) = .empty;
+    for (path) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or std.mem.findScalar(u8, "/%-._~", ch) != null) {
+            try escaped.append(allocator, ch);
+        } else {
+            try escaped.appendSlice(allocator, try allocator.print("%{X:0>2}", .{ch}));
+        }
+    }
+    return escaped.items;
+}
 
-    if (sha_cache.get(cache_key)) |sha| return sha;
-
-    const api_url = switch (platform) {
-        .github => try allocator.print("https://api.github.com/repos/{s}/commits/{s}", .{ repo, ref }),
-        .gitlab => blk: {
-            const encoded_repo = try std.mem.replaceOwned(u8, allocator, repo, "/", "%2F");
-            break :blk try allocator.print("https://gitlab.com/api/v4/projects/{s}/repository/commits/{s}", .{ encoded_repo, ref });
+fn shaQueryUrl(allocator: std.mem.Allocator, key: ShaCacheKey) ![]const u8 {
+    const ref = key.ref;
+    const path = try escapeUrlPath(allocator, key.path);
+    switch (key.platform) {
+        .github => {
+            const repo_url = try allocator.print("https://api.github.com/repos/{s}", .{key.repo});
+            return switch (key.query) {
+                .commit => allocator.print("{s}/commits/{s}", .{ repo_url, ref }),
+                .last_change => allocator.print("{s}/commits?sha={s}&path={s}&per_page=1", .{ repo_url, ref, path }),
+                .file_exists, .directory_exists => allocator.print("{s}/contents/{s}?ref={s}", .{ repo_url, path, ref }),
+            };
         },
-        .codeberg => try allocator.print("https://codeberg.org/api/v1/repos/{s}/git/commits/{s}", .{ repo, ref }),
-    };
+        .gitlab => {
+            const encoded_repo = try std.mem.replaceOwned(u8, allocator, key.repo, "/", "%2F");
+            const repo_url = try allocator.print("https://gitlab.com/api/v4/projects/{s}/repository", .{encoded_repo});
+            return switch (key.query) {
+                .commit => allocator.print("{s}/commits/{s}", .{ repo_url, ref }),
+                .last_change => allocator.print("{s}/commits?ref_name={s}&path={s}&per_page=1", .{ repo_url, ref, path }),
+                .file_exists => allocator.print("{s}/files/{s}?ref={s}", .{
+                    repo_url,
+                    try std.mem.replaceOwned(u8, allocator, path, "/", "%2F"),
+                    ref,
+                }),
+                .directory_exists => allocator.print("{s}/tree?path={s}&ref={s}&per_page=1", .{ repo_url, path, ref }),
+            };
+        },
+        .codeberg => {
+            const repo_url = try allocator.print("https://codeberg.org/api/v1/repos/{s}", .{key.repo});
+            return switch (key.query) {
+                .commit => allocator.print("{s}/git/commits/{s}", .{ repo_url, ref }),
+                .last_change => allocator.print("{s}/commits?sha={s}&path={s}&limit=1&stat=false&files=false&verification=false", .{ repo_url, ref, path }),
+                .file_exists, .directory_exists => allocator.print("{s}/contents/{s}?ref={s}", .{ repo_url, path, ref }),
+            };
+        },
+    }
+}
+
+fn fetchSha(allocator: std.mem.Allocator, ctx: GlobalContext, key: ShaCacheKey) ![]const u8 {
+    if (ctx.sha_cache.get(key)) |sha| return sha;
+
+    const platform = key.platform;
+    const api_url = try shaQueryUrl(allocator, key);
 
     var aw = try std.Io.Writer.Allocating.initCapacity(allocator, 4096);
-    var client = std.http.Client{ .allocator = allocator, .io = io };
+    var client = std.http.Client{ .allocator = allocator, .io = ctx.io };
 
     var authorization: std.http.Client.Request.Headers.Value = undefined;
 
     switch (platform) {
         .github => {
-            if (environ.get("GITHUB_TOKEN")) |token| {
+            if (ctx.environ.get("GITHUB_TOKEN")) |token| {
                 const auth_value = try allocator.print("Bearer {s}", .{token});
                 authorization = .{ .override = auth_value };
             } else {
@@ -2242,10 +2556,9 @@ fn fetchLatestCommitSha(
     if (status_code >= 400) {
         const json_bytes = aw.toOwnedSlice() catch "";
         defer if (json_bytes.len > 0) allocator.free(json_bytes);
-        std.log.err("{s} API error fetching commit SHA for {s}/{s}: HTTP {d} ({s}){s}{s}", .{
+        std.log.err("{s} API error fetching {s}: HTTP {d} ({s}){s}{s}", .{
             platform_name,
-            repo,
-            ref,
+            api_url,
             status_code,
             @tagName(result.status),
             if (json_bytes.len > 0) ": " else "",
@@ -2257,39 +2570,50 @@ fn fetchLatestCommitSha(
     const json_bytes = try aw.toOwnedSlice();
     defer allocator.free(json_bytes);
 
+    if (key.query == .file_exists or key.query == .directory_exists) return cacheSha(ctx.sha_cache, key, key.ref);
+
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
+
+    const commit = switch (parsed.value) {
+        .array => |commits| if (commits.items.len > 0) commits.items[0] else {
+            std.log.err("{s} has no commits for {s} in {s} at {s}", .{ platform_name, key.path, key.repo, key.ref });
+            return FetchError.HttpError;
+        },
+        else => |value| value,
+    };
 
     const sha_field_name = switch (platform) {
         .github, .codeberg => "sha",
         .gitlab => "id",
     };
 
-    const sha = parsed.value.object.get(sha_field_name) orelse {
-        std.log.err("{s} API error: missing '{s}' field in response for {s}/{s}: {s}", .{
+    const sha = commit.object.get(sha_field_name) orelse {
+        std.log.err("{s} API error: missing '{s}' field in response for {s}: {s}", .{
             platform_name,
             sha_field_name,
-            repo,
-            ref,
+            api_url,
             json_bytes,
         });
         return FetchError.HttpError;
     };
+    return cacheSha(ctx.sha_cache, key, sha.string);
+}
 
-    const cache_allocator = sha_cache.allocator;
-    const repo_owned = try cache_allocator.dupe(u8, repo);
-    errdefer cache_allocator.free(repo_owned);
-    const ref_owned = try cache_allocator.dupe(u8, ref);
-    errdefer cache_allocator.free(ref_owned);
-    const owned_key: ShaCacheKey = .{
-        .platform = platform,
-        .repo = repo_owned,
-        .ref = ref_owned,
-    };
-    const sha_owned = try cache_allocator.dupe(u8, sha.string);
-    errdefer cache_allocator.free(sha_owned);
-    try sha_cache.put(owned_key, sha_owned);
-    return sha_owned;
+/// Returns the cache's copy of the SHA, which outlives the current file.
+fn cacheSha(sha_cache: *ShaCache, key: ShaCacheKey, sha: []const u8) ![]const u8 {
+    const allocator = sha_cache.allocator;
+    var owned_key = key;
+    owned_key.repo = try allocator.dupe(u8, key.repo);
+    errdefer allocator.free(owned_key.repo);
+    owned_key.ref = try allocator.dupe(u8, key.ref);
+    errdefer allocator.free(owned_key.ref);
+    owned_key.path = try allocator.dupe(u8, key.path);
+    errdefer allocator.free(owned_key.path);
+    const owned_sha = try allocator.dupe(u8, sha);
+    errdefer allocator.free(owned_sha);
+    try sha_cache.put(owned_key, owned_sha);
+    return owned_sha;
 }
 
 const max_file_bytes = 100_000_000;
@@ -2463,7 +2787,7 @@ fn skipToEndLine(
             } else if (std.mem.startsWith(u8, first, "https://")) {
                 var action: ?Action = null;
                 while (args.next()) |command| _ = parseAction(command, &action) catch false;
-                if (action == .track or action == .check_freeze) nesting += 1;
+                if (action != null and action.?.opensSlice()) nesting += 1;
             }
         }
     } else {
@@ -2490,7 +2814,7 @@ const OutsideLines = struct {
             if (mightMatchTag(line)) {
                 if (matchesTag(&self.fc, line)) |match| {
                     if (parseTag(&self.fc, match, line)) |tag| {
-                        if (tag.action == .track or tag.action == .check_freeze) {
+                        if (tag.action.opensSlice()) {
                             _ = skipToEndLine(&self.fc, &self.lines, tag.indent);
                         }
                     }
@@ -3037,6 +3361,256 @@ test "a slice just below the last hunk's context keeps its length" {
         "// copyv: " ++ test_url ++ test_old_sha ++ "/src#L5-L8 begin\n" ++ body ++ "// copyv: end\n",
         "// copyv: " ++ test_url ++ test_new_sha ++ "/src#L6-L9 begin\n" ++ body ++ "// copyv: end\n",
     );
+}
+
+test "a sha-only URL names a file, a directory or a repository, and only its commit is replaced" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const new = test_new_sha;
+    const Case = struct { url: []const u8, repo: []const u8, ref: ?[]const u8, path: []const u8, updated: []const u8 };
+    const cases = [_]Case{
+        .{ .url = "https://github.com/o/r", .repo = "o/r", .ref = null, .path = "", .updated = "https://github.com/o/r/tree/" ++ new },
+        .{ .url = "https://github.com/o/r/?tab=readme#usage", .repo = "o/r", .ref = null, .path = "", .updated = "https://github.com/o/r/tree/" ++ new ++ "?tab=readme#usage" },
+        .{ .url = "https://github.com/o/tree/tree/main", .repo = "o/tree", .ref = "main", .path = "", .updated = "https://github.com/o/tree/tree/" ++ new },
+        .{ .url = "https://github.com/o/r/tree/main/a/b/", .repo = "o/r", .ref = "main", .path = "a/b", .updated = "https://github.com/o/r/tree/" ++ new ++ "/a/b/" },
+        .{ .url = "https://github.com/o/r/blob/v1/a.md?plain=1#Links", .repo = "o/r", .ref = "v1", .path = "a.md", .updated = "https://github.com/o/r/blob/" ++ new ++ "/a.md?plain=1#Links" },
+        .{ .url = "https://gitlab.com/g/sub/r", .repo = "g/sub/r", .ref = null, .path = "", .updated = "https://gitlab.com/g/sub/r/-/tree/" ++ new },
+        .{ .url = "https://gitlab.com/g/sub/r/-/tree/main", .repo = "g/sub/r", .ref = "main", .path = "", .updated = "https://gitlab.com/g/sub/r/-/tree/" ++ new },
+        .{ .url = "https://gitlab.com/g/r/-/blob/main/a.md?plain=1", .repo = "g/r", .ref = "main", .path = "a.md", .updated = "https://gitlab.com/g/r/-/blob/" ++ new ++ "/a.md?plain=1" },
+        .{ .url = "https://codeberg.org/o/r", .repo = "o/r", .ref = null, .path = "", .updated = "https://codeberg.org/o/r/src/commit/" ++ new },
+        .{ .url = "https://codeberg.org/o/r/src/branch/main/a", .repo = "o/r", .ref = "main", .path = "a", .updated = "https://codeberg.org/o/r/src/commit/" ++ new ++ "/a" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.url});
+        const source = try ShaOnlySource.parse(case.url);
+        try std.testing.expectEqualStrings(case.repo, source.repo);
+        try std.testing.expectEqualDeep(case.ref, source.ref);
+        try std.testing.expectEqualStrings(case.path, source.path);
+        try std.testing.expectEqualStrings(case.updated, try source.urlAt(arena.allocator(), new));
+    }
+
+    for ([_][]const u8{
+        "https://",
+        "https://github.com",
+        "https://github.com/o",
+        "https://github.com/o/",
+        "https://github.com/o/r/tree/",
+        "https://github.com/o/r/issues/1",
+        "https://gitlab.com/g/r/-/issues/1",
+        "https://example.com/o/r",
+    }) |url| try std.testing.expectError(error.UnsupportedUrl, ShaOnlySource.parse(url));
+    try std.testing.expectError(error.UnexpectedLineNumbers, ShaOnlySource.parse("https://github.com/o/r/blob/main/a#L1-L2"));
+}
+
+test "a GitLab tag drops ref_type when its branch is replaced with a commit" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var sha_cache = ShaCache.init(std.testing.allocator);
+    defer sha_cache.deinit();
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var unmigrated: usize = 0;
+    var ctx = GlobalContext{
+        .arena = &arena,
+        .io = io,
+        .environ = &env,
+        .cache_dir = tmp.dir,
+        .sha_cache = &sha_cache,
+        .platform_filter = .{},
+        .use_gitignore = false,
+        .update_mode = .all,
+        .unmigrated = &unmigrated,
+    };
+    const sha = test_new_sha;
+    for ([_][]const u8{ "HEAD", "main" }) |ref| {
+        try sha_cache.put(.{ .platform = .gitlab, .repo = "g/r", .ref = ref }, sha);
+    }
+    try sha_cache.put(.{ .query = .file_exists, .platform = .gitlab, .repo = "g/r", .ref = sha, .path = "f.js" }, sha);
+    try tmp.dir.createDirPath(io, "files/g/r/f.js/2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "files/g/r/f.js/2/" ++ sha[1..], .data = "one();\ntwo();\n" });
+
+    const tag = "// copyv: https://gitlab.com/g/r/-/blob/";
+    const end = "// copyv: end\n";
+    for ([_]struct { before: []const u8, after: []const u8, freeze: bool = false }{
+        .{ .before = "main/f.js?ref_type=heads#L1-2\n", .after = sha ++ "/f.js#L1-2 begin\none();\ntwo();\n" ++ end },
+        .{ .before = "main/f.js?ref_type=heads\n", .after = sha ++ "/f.js freeze\none();\ntwo();\n" ++ end, .freeze = true },
+        // A slice pinned with the parameter still in place loses it too.
+        .{ .before = sha ++ "/f.js?ref_type=heads#L1-1 begin\none();\n" ++ end, .after = sha ++ "/f.js#L1-1 begin\none();\n" ++ end },
+        .{ .before = "main/f.js?plain=1&ref_type=heads&x=2#L1-1\n", .after = sha ++ "/f.js?plain=1&x=2#L1-1 begin\none();\n" ++ end },
+        .{ .before = "main/f.js?ref_type=heads sha-only\n", .after = sha ++ "/f.js sha-only\n" },
+        .{ .before = "main/f.js?ref_type=heads&plain=1#Usage sha-only\n", .after = sha ++ "/f.js?plain=1#Usage sha-only freeze\n", .freeze = true },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.before});
+        ctx.freeze = case.freeze;
+        const before = try std.mem.concat(std.testing.allocator, u8, &.{ tag, case.before });
+        defer std.testing.allocator.free(before);
+        const after = try std.mem.concat(std.testing.allocator, u8, &.{ tag, case.after });
+        defer std.testing.allocator.free(after);
+        try tmp.dir.writeFile(io, .{ .sub_path = "destination.js", .data = before });
+        try updateFile(ctx, tmp.dir, "destination.js");
+        const result = try tmp.dir.readFileAlloc(io, "destination.js", std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(after, result);
+    }
+}
+
+test "a path from a URL is escaped for an API query without encoding it twice" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("a%20b/c%2B%2B/%5Bid%5D.ts", try escapeUrlPath(arena.allocator(), "a%20b/c++/[id].ts"));
+}
+
+test "a sha-only tag moves to the head commit when what it names has changed" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var sha_cache = ShaCache.init(std.testing.allocator);
+    defer sha_cache.deinit();
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var unmigrated: usize = 0;
+    var ctx = GlobalContext{
+        .arena = &arena,
+        .io = io,
+        .environ = &env,
+        .cache_dir = tmp.dir,
+        .sha_cache = &sha_cache,
+        .platform_filter = .{},
+        .use_gitignore = false,
+        .update_mode = .all,
+        .unmigrated = &unmigrated,
+    };
+
+    // The tests have no network, so a query missing from the cache fails them.
+    const old = test_old_sha;
+    const new = test_new_sha;
+    const branch = "3333333333333333333333333333333333333333";
+    const repo = "example/repo";
+    try sha_cache.put(.{ .platform = .github, .repo = repo, .ref = "HEAD" }, new);
+    try sha_cache.put(.{ .platform = .github, .repo = repo, .ref = "release" }, branch);
+    for ([_]struct { path: []const u8, old: []const u8, new: []const u8 }{
+        .{ .path = "changed", .old = old, .new = new },
+        .{ .path = "same", .old = old, .new = old },
+        .{ .path = "f.js", .old = old, .new = new },
+    }) |change| {
+        try sha_cache.put(.{ .query = .last_change, .platform = .github, .repo = repo, .ref = old, .path = change.path }, change.old);
+        try sha_cache.put(.{ .query = .last_change, .platform = .github, .repo = repo, .ref = new, .path = change.path }, change.new);
+    }
+    try sha_cache.put(.{ .query = .last_change, .platform = .github, .repo = repo, .ref = branch, .path = "changed" }, old);
+    try sha_cache.put(.{ .query = .directory_exists, .platform = .github, .repo = repo, .ref = new, .path = "changed" }, new);
+    try sha_cache.put(.{ .query = .directory_exists, .platform = .github, .repo = repo, .ref = branch, .path = "changed" }, branch);
+    try sha_cache.put(.{ .query = .file_exists, .platform = .github, .repo = repo, .ref = new, .path = "f.js" }, new);
+    try tmp.dir.createDirPath(io, "files/example/repo/f.js/1");
+    try tmp.dir.createDirPath(io, "files/example/repo/f.js/2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "files/example/repo/f.js/1/" ++ old[1..], .data = "one();\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "files/example/repo/f.js/2/" ++ new[1..], .data = "two();\n" });
+
+    const url = "https://github.com/example/repo";
+    const tree = "// copyv: " ++ url ++ "/tree/";
+    const blob = "// copyv: " ++ url ++ "/blob/";
+    const end = "// copyv: end\n";
+    const frozen = tree ++ old ++ "/changed sha-only freeze\n";
+    const pinned = tree ++ old ++ "/changed sha-only\n";
+    // Each tag is a single line, so what is below it is read as usual.
+    const slice = blob ++ old ++ "/f.js begin\none();\n" ++ end;
+    const updated_slice = blob ++ new ++ "/f.js begin\ntwo();\n" ++ end;
+    const nested = blob ++ old ++ "/f.js freeze\n" ++ frozen ++ pinned ++ "local();\n" ++ end;
+
+    const Case = struct {
+        file: []const u8,
+        expected: ?[]const u8 = null,
+        name: []const u8 = "destination.js",
+        pinned: bool = false,
+        migrate: bool = false,
+        reindent: ?Reindent = null,
+        freeze: bool = false,
+        force_eol: ?Eol = null,
+        update_mode: UpdateMode = .all,
+        platform_filter: PlatformFilter = .{},
+        rerange: ?Rerange = null,
+    };
+    const cases = [_]Case{
+        .{ .file = pinned ++ slice, .expected = tree ++ new ++ "/changed sha-only\n" ++ updated_slice },
+        .{ .file = tree ++ old ++ "/same sha-only\n" ++ slice, .expected = tree ++ old ++ "/same sha-only\n" ++ updated_slice },
+        .{ .file = blob ++ old ++ "/f.js sha-only\n", .expected = blob ++ new ++ "/f.js sha-only\n" },
+        .{ .file = tree ++ old ++ " sha-only\n", .expected = tree ++ new ++ " sha-only\n" },
+        .{ .file = frozen ++ slice, .expected = frozen ++ updated_slice },
+        .{ .file = nested },
+        .{ .file = "// copyv: " ++ url ++ " sha-only\n", .expected = tree ++ new ++ " sha-only\n" },
+        .{ .update_mode = .changed, .file = pinned, .expected = tree ++ new ++ "/changed sha-only\n" },
+        .{ .platform_filter = .{ .github = false }, .file = pinned },
+        // Everything around the commit stays as written.
+        .{
+            .file = "  /*  copyv:  " ++ url ++ "/tree/" ++ old ++ "/changed   sha-only  */ // note\r\nlocal();",
+            .expected = "  /*  copyv:  " ++ url ++ "/tree/" ++ new ++ "/changed   sha-only  */ // note\r\nlocal();",
+        },
+        .{
+            .name = "destination.json",
+            .file = "{\n  \"$copyv\": \"" ++ url ++ "/tree/" ++ old ++ "/changed sha-only\",\n  \"a\": 1\n}\n",
+            .expected = "{\n  \"$copyv\": \"" ++ url ++ "/tree/" ++ new ++ "/changed sha-only\",\n  \"a\": 1\n}\n",
+        },
+        // `--freeze` pins and freezes a pending tag, at the revision it names.
+        .{
+            .freeze = true,
+            .file = tree ++ "release/changed sha-only\n/* copyv: " ++ url ++ " sha-only */\n" ++ pinned ++ frozen ++ slice,
+            .expected = tree ++ branch ++ "/changed sha-only freeze\n/* copyv: " ++ url ++ "/tree/" ++ new ++ " sha-only freeze */\n" ++ pinned ++ frozen ++ slice,
+        },
+        .{ .pinned = true, .file = tree ++ "release/changed sha-only\n" ++ pinned ++ frozen ++ slice },
+        .{ .pinned = true, .force_eol = .crlf, .file = pinned ++ frozen },
+        .{ .migrate = true, .file = pinned ++ frozen ++ slice },
+        .{ .reindent = .as_tagged, .file = pinned ++ frozen ++ slice },
+        .{
+            .rerange = .{ .range = .{ .start = 1, .end = 1 } },
+            .file = pinned ++ frozen ++ blob ++ old ++ "/f.js#L1-L1 begin\none();\n" ++ end,
+        },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        ctx.pinned = case.pinned;
+        ctx.migrate = case.migrate;
+        ctx.reindent = case.reindent;
+        ctx.freeze = case.freeze;
+        ctx.force_eol = case.force_eol;
+        ctx.update_mode = case.update_mode;
+        ctx.platform_filter = case.platform_filter;
+        ctx.rerange = case.rerange;
+        try tmp.dir.writeFile(io, .{ .sub_path = case.name, .data = case.file });
+        // A second run finds nothing left to do.
+        for (0..2) |_| {
+            try updateFile(ctx, tmp.dir, case.name);
+            const result = try tmp.dir.readFileAlloc(io, case.name, std.testing.allocator, .limited(4096));
+            defer std.testing.allocator.free(result);
+            try std.testing.expectEqualStrings(case.expected orelse case.file, result);
+        }
+    }
+
+    // A pending branch tag is pinned where the branch is, and follows the
+    // repository's head from there.
+    ctx = .{
+        .arena = &arena,
+        .io = io,
+        .environ = &env,
+        .cache_dir = tmp.dir,
+        .sha_cache = &sha_cache,
+        .platform_filter = .{},
+        .use_gitignore = false,
+        .update_mode = .all,
+        .unmigrated = &unmigrated,
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "destination.js", .data = tree ++ "release/changed sha-only\n" });
+    for ([_][]const u8{ branch, new }) |sha| {
+        try updateFile(ctx, tmp.dir, "destination.js");
+        const result = try tmp.dir.readFileAlloc(io, "destination.js", std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(result);
+        const expected = try std.mem.concat(std.testing.allocator, u8, &.{ tree, sha, "/changed sha-only\n" });
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, result);
+    }
 }
 
 test "rerange parses positive inclusive source lines" {
@@ -3899,6 +4473,8 @@ const usage_text =
     \\Updates every copyv slice in the given files and directories, pulling in the
     \\latest changes from each slice's source. Directories are searched
     \\recursively, so `copyv .` updates every slice under the current directory.
+    \\A `sha-only` tag copies nothing, and only its commit is updated, when the
+    \\file, directory or repository it names changes.
     \\
     \\Options:
     \\  -h, --help                    Print this help and exit
@@ -3911,7 +4487,8 @@ const usage_text =
     \\                                Resize the one pinned slice overlapping these
     \\                                upstream lines. SOURCE is a path or filename
     \\      --freeze                  Expand pending URLs at the revisions they name
-    \\                                as frozen slices. Skip existing slices
+    \\                                as frozen slices. Skip existing slices and
+    \\                                sha-only tags that already name a commit
     \\      --changed                 Rewrite only slices whose source content
     \\                                changed, leaving a slice untouched when only
     \\                                its commit SHA or line numbers changed
