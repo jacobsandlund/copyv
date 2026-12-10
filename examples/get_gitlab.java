@@ -1,1 +1,1 @@
-/* copyv: https://gitlab.com/fdroid/fdroidclient/-/blob/master/app/src/main/java/org/fdroid/fdroid/Hasher.java?ref_type=heads#L69-98 */
+/* copyv: https://gitlab.com/axet/android-library/-/blob/master/src/main/java/com/github/axet/androidlibrary/animations/MarginAnimation.java?ref_type=heads#L39-60 */

@@ -216,23 +216,6 @@ A branch or tag whose name contains `/`, such as `release/1.x`, is not
 supported in a URL, for slices and `sha-only` tags alike: copyv reads only
 `release` as the name. Use a commit URL instead.
 
-### GitHub's rate limit
-
-GitHub allows 60 API requests an hour without a token, and slices and
-`sha-only` tags share them. A run spends:
-
-- one request for each repository's latest commit
-- one for each branch named in a pending URL
-- one or two for each `sha-only` path in a repository with new commits, and
-  one more when that path has changed
-
-Copied files are downloaded without the API. When the limit runs out, copyv
-says so once and leaves the remaining GitHub slices and tags as they are until
-a later run. Set `GITHUB_TOKEN` to a GitHub token to raise the limit to 5000 an
-hour.
-
-### Example
-
 In the Neovim example, a regular update merges in the latest changes, including [commit `286628d`](https://github.com/nvim-telescope/telescope.nvim/commit/286628d9f2056cc71d3f3871b5ca4f3209de0dbf) which adds a missing `<leader>`, and updates the SHA:
 
 ```diff
@@ -249,3 +232,18 @@ In the Neovim example, a regular update merges in the latest changes, including 
 +vim.keymap.set('n', '<leader>fh', builtin.help_tags, { desc = 'Telescope help tags' })
  -- copyv: end
 ```
+
+### GitHub's rate limit
+
+GitHub allows 60 API requests an hour without a token, and slices and
+`sha-only` tags share them. A run spends:
+
+- one request for each repository's latest commit
+- one for each branch named in a pending URL
+- one or two for each `sha-only` path in a repository with new commits, and
+  one more when that path has changed
+
+Copied files are downloaded without the API. When the limit runs out, copyv
+says so once and leaves the remaining GitHub slices and tags as they are until
+a later run. Set `GITHUB_TOKEN` to a GitHub token to raise the limit to 5000 an
+hour.

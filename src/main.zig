@@ -1168,7 +1168,7 @@ fn updateSlice(
     const pinned_only = ctx.pinned or format_indent;
     const reindent_at_pin = format_indent and indent.enabled;
     const visit = if (ctx.rerange != null) true else if (pinned_only)
-        action != .get and ref.len == 40 and (reindent_at_pin or ctx.force_eol != null)
+        action != .get and source.pin() != null and (reindent_at_pin or ctx.force_eol != null)
     else if (ctx.freeze)
         action == .get
     else
@@ -1195,8 +1195,8 @@ fn updateSlice(
     const base_end = if (range) |r| r.end else 0;
     const path = source.path;
 
-    const base_sha = if (ref.len == 40)
-        ref
+    const base_sha = if (source.pin()) |pin|
+        pin
     else
         fetchSha(allocator, ctx, .{ .platform = platform, .repo = repo, .ref = ref }) catch |err| switch (err) {
             FetchError.HttpError, FetchError.NotFound, FetchError.RateLimited => |failure| return skipSliceAfterFetchError(
@@ -1334,7 +1334,7 @@ fn updateSlice(
             else => unreachable,
         }
     } else {
-        std.debug.assert(action == .track or (action == .get and ref.len == 40));
+        std.debug.assert(action == .track or (action == .get and source.pin() != null));
         const new_file = fetchFile(
             allocator,
             ctx,
@@ -2158,10 +2158,10 @@ const ShaOnlyUpdate = union(enum) {
     fn warning(update: ShaOnlyUpdate, allocator: std.mem.Allocator, source: SourceUrl) !?[]const u8 {
         // A branch name is cut at its first slash, so it can be the reason
         // that a ref or a path is not there.
-        const hint = if (source.pin() == null and source.path.len > 0) " A branch name that contains `/` is not supported." else "";
+        const hint = if (source.pin() == null and source.path.len > 0) " If the branch's name contains `/`, use the URL of a commit instead." else "";
         return switch (update) {
             .current, .move_to => null,
-            .ref_not_found => |ref| try allocator.print("Found no public repository {s} with the ref {s}.{s}", .{ source.repo, ref, hint }),
+            .ref_not_found => |ref| try allocator.print("{s} has no ref {s}, or the repository is missing or private.{s}", .{ source.repo, ref, hint }),
             .path_not_found => |missing| if (missing.last_change) |commit|
                 try allocator.print("{s} no longer exists upstream at {s}. {s} was the last commit to change it. Update or remove the tag, or add `freeze` to keep it.", .{
                     source.path,
@@ -2272,7 +2272,7 @@ const SourceUrl = struct {
     /// The commit the URL names. Without one, the tag is pending.
     fn pin(source: SourceUrl) ?[]const u8 {
         const ref = source.ref orelse return null;
-        return if (ref.len == 40) ref else null;
+        return if (isCommitSha(ref)) ref else null;
     }
 
     /// What to call the URL's target in a message.
@@ -2554,26 +2554,64 @@ const Hosts = struct {
         body: []const u8,
     };
 
+    const Answer = union(enum) {
+        response: Response,
+        redirect: []const u8,
+    };
+
+    const max_redirects = 3;
+
+    /// Follows redirects itself, because `std.http.Client` would send the
+    /// `authorization` header on to any host. Its `privileged_headers` are
+    /// meant to be dropped there, but Zig 0.17.1 never sends them at all. It
+    /// also does not follow a redirect of a `HEAD` request.
     fn send(hosts: *Hosts, allocator: std.mem.Allocator, request: Request) !Response {
-        return hosts.sendOnce(allocator, request) catch |err| switch (err) {
-            // The host may have closed a connection that was left open while
-            // idle. The failed request discarded it, so this opens another.
-            error.HttpConnectionClosing, error.ReadFailed, error.WriteFailed => hosts.sendOnce(allocator, request),
-            else => err,
-        };
+        var uri = try std.Uri.parse(request.url);
+        var authorization = request.authorization;
+        for (0..max_redirects + 1) |_| {
+            const answer = hosts.sendOnce(allocator, request, uri, authorization) catch |err| switch (err) {
+                // The host may have closed a connection that was left open
+                // while idle. The failed request discarded it, so this opens
+                // another.
+                error.HttpConnectionClosing, error.ReadFailed, error.WriteFailed => try hosts.sendOnce(allocator, request, uri, authorization),
+                else => |e| return e,
+            };
+            const location = switch (answer) {
+                .response => |response| return response,
+                .redirect => |location| location,
+            };
+            // Room for a relative location to be merged with the current path.
+            var buffer = try allocator.alloc(u8, location.len + request.url.len + 8 * 1024);
+            @memcpy(buffer[0..location.len], location);
+            const target = try uri.resolveInPlace(location.len, &buffer);
+            if (!try sameOrigin(uri, target)) authorization = null;
+            uri = target;
+        }
+        return error.TooManyHttpRedirects;
     }
 
-    fn sendOnce(hosts: *Hosts, allocator: std.mem.Allocator, request: Request) !Response {
-        var req = try hosts.client.request(request.method, try std.Uri.parse(request.url), .{
-            .headers = .{ .authorization = if (request.authorization) |value| .{ .override = value } else .default },
+    fn sameOrigin(a: std.Uri, b: std.Uri) !bool {
+        var a_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+        var b_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+        const a_host = try std.Io.net.HostName.fromUri(a, &a_buffer);
+        const b_host = try std.Io.net.HostName.fromUri(b, &b_buffer);
+        return std.ascii.eqlIgnoreCase(a.scheme, b.scheme) and a_host.eql(b_host) and a.port == b.port;
+    }
+
+    fn sendOnce(hosts: *Hosts, allocator: std.mem.Allocator, request: Request, uri: std.Uri, authorization: ?[]const u8) !Answer {
+        var req = try hosts.client.request(request.method, uri, .{
+            .redirect_behavior = .unhandled,
+            .headers = .{ .authorization = if (authorization) |value| .{ .override = value } else .default },
         });
         defer req.deinit();
         try req.sendBodiless();
-        var redirect_buffer: [8 * 1024]u8 = undefined;
-        var response = try req.receiveHead(&redirect_buffer);
+        var response = try req.receiveHead(&.{});
         const status = response.head.status;
+        if (status.class() == .redirect) {
+            if (response.head.location) |location| return .{ .redirect = try allocator.dupe(u8, location) };
+        }
         if (request.method == .HEAD or (request.ignore_body and status.class() == .success)) {
-            return .{ .status = status, .body = "" };
+            return .{ .response = .{ .status = status, .body = "" } };
         }
 
         const decompress_buffer: []u8 = switch (response.head.content_encoding) {
@@ -2586,7 +2624,7 @@ const Hosts = struct {
         var transfer_buffer: [64]u8 = undefined;
         var decompress: std.http.Decompress = undefined;
         const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-        return .{ .status = status, .body = try reader.allocRemaining(allocator, request.body_limit) };
+        return .{ .response = .{ .status = status, .body = try reader.allocRemaining(allocator, request.body_limit) } };
     }
 };
 
@@ -2595,28 +2633,56 @@ fn shaQueryMethod(key: ShaCacheKey) std.http.Method {
     return if (key.query == .path_exists and key.platform != .codeberg) .HEAD else .GET;
 }
 
-/// The cache file for the last change up to a commit, which never changes.
+/// How many commits' answers a path's `last_change` file holds. The newest
+/// push out the oldest, so a tag whose pin was pushed out asks for it again
+/// once in this many head commits.
+const kept_last_changes = 32;
+
+/// The cache file for a path's last changes. Each line has a commit and the
+/// last change up to it, which never changes, with the newest answer first.
 /// The path is hashed because it may be longer than a file name, or differ
 /// from another only in case.
-fn lastChangeCacheName(allocator: std.mem.Allocator, key: ShaCacheKey) ![]const u8 {
+fn lastChangesCacheName(allocator: std.mem.Allocator, key: ShaCacheKey) ![]const u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(key.repo);
     hasher.update("\x00");
     hasher.update(key.path);
     const digest = std.fmt.bytesToHex(hasher.finalResult(), .lower);
-    return allocator.print("last_change/{t}/{s}/{s}", .{ key.platform, digest, key.ref });
+    return allocator.print("last_change/{t}/{s}.txt", .{ key.platform, digest });
+}
+
+fn readLastChanges(allocator: std.mem.Allocator, ctx: GlobalContext, key: ShaCacheKey) ![]const u8 {
+    const name = try lastChangesCacheName(allocator, key);
+    return ctx.cache_dir.readFileAlloc(ctx.io, name, allocator, .limited(64 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
 }
 
 fn readLastChange(allocator: std.mem.Allocator, ctx: GlobalContext, key: ShaCacheKey) !?[]const u8 {
-    const name = try lastChangeCacheName(allocator, key);
-    const bytes = ctx.cache_dir.readFileAlloc(ctx.io, name, allocator, .limited(64)) catch return null;
-    return if (isCommitSha(bytes)) bytes else null;
+    var lines = std.mem.splitScalar(u8, try readLastChanges(allocator, ctx, key), '\n');
+    while (lines.next()) |line| {
+        const change = std.mem.cutPrefix(u8, line, key.ref) orelse continue;
+        if (change.len > 0 and change[0] == ' ' and isCommitSha(change[1..])) return change[1..];
+    }
+    return null;
 }
 
 fn writeLastChange(allocator: std.mem.Allocator, ctx: GlobalContext, key: ShaCacheKey, sha: []const u8) !void {
-    const name = try lastChangeCacheName(allocator, key);
+    const name = try lastChangesCacheName(allocator, key);
+    var lines = std.mem.splitScalar(u8, try readLastChanges(allocator, ctx, key), '\n');
+    var data: std.ArrayList(u8) = .empty;
+    try data.print(allocator, "{s} {s}\n", .{ key.ref, sha });
+    var kept: usize = 1;
+    while (lines.next()) |line| {
+        if (kept == kept_last_changes) break;
+        if (line.len == 0 or std.mem.startsWith(u8, line, key.ref)) continue;
+        try data.appendSlice(allocator, line);
+        try data.append(allocator, '\n');
+        kept += 1;
+    }
     try ctx.cache_dir.createDirPath(ctx.io, std.Io.Dir.path.dirnamePosix(name).?);
-    try ctx.cache_dir.writeFile(ctx.io, .{ .sub_path = name, .data = sha });
+    try ctx.cache_dir.writeFile(ctx.io, .{ .sub_path = name, .data = data.items });
 }
 
 fn isCommitSha(text: []const u8) bool {
@@ -2703,7 +2769,9 @@ fn shaQueryUrl(allocator: std.mem.Allocator, key: ShaCacheKey) ![]const u8 {
 
 fn fetchSha(allocator: std.mem.Allocator, ctx: GlobalContext, key: ShaCacheKey) ![]const u8 {
     if (ctx.sha_cache.get(key)) |answer| return answer orelse FetchError.NotFound;
-    if (key.query == .last_change) {
+    // Only the answer for a commit never changes.
+    const keeps_between_runs = key.query == .last_change and isCommitSha(key.ref);
+    if (keeps_between_runs) {
         if (try readLastChange(allocator, ctx, key)) |sha| return cacheSha(ctx.sha_cache, key, sha);
     }
     if (key.platform == .github and ctx.hosts.github_rate_limited) return FetchError.RateLimited;
@@ -2773,7 +2841,7 @@ fn fetchSha(allocator: std.mem.Allocator, ctx: GlobalContext, key: ShaCacheKey) 
         try cacheAnswer(ctx.sha_cache, key, null);
         return FetchError.NotFound;
     };
-    if (key.query == .last_change) try writeLastChange(allocator, ctx, key, sha);
+    if (keeps_between_runs) try writeLastChange(allocator, ctx, key, sha);
     return cacheSha(ctx.sha_cache, key, sha);
 }
 
@@ -2969,6 +3037,10 @@ fn skipToEndLine(
             } else if (std.mem.startsWith(u8, first, "https://")) {
                 var commands: ActionCommands = .{};
                 while (args.next()) |command| _ = commands.read(command);
+                // Conflicting commands are an error on a tag that copyv acts on,
+                // but this one is part of the copied text. Of those commands,
+                // only `begin` implies an `end`: `get freeze` was once how to
+                // write a pending tag.
                 const opens_slice = if (commands.action()) |action| action.opensSlice() else |_| commands.begin;
                 if (opens_slice) nesting += 1;
             }
@@ -3632,6 +3704,10 @@ test "a URL names a file, a directory or a repository, and only its commit is re
         "https://codeberg.org/o/r/src/branch/main",
     }) |url| try std.testing.expectError(error.NotAFile, SourceUrl.parseFile(url));
     _ = try SourceUrl.parseFile("https://codeberg.org/o/r/src/branch/main/a#L1-L2");
+
+    const long_branch = "a-branch-name-that-is-as-long-as-a-commit";
+    try std.testing.expectEqual(null, (try SourceUrl.parse("https://github.com/o/r/tree/" ++ long_branch[0..40])).pin());
+    try std.testing.expectEqualStrings(new, (try SourceUrl.parse("https://github.com/o/r/tree/" ++ new)).pin().?);
 }
 
 test "a sha-only tag takes no line numbers or indent, and its freeze needs a commit" {
@@ -3703,6 +3779,81 @@ test "each query has its own URL on each host" {
     }
 }
 
+/// Answers each connection with the next response, keeps the start of the
+/// request it got, and closes the connection whatever the response said.
+fn serveResponses(server: *std.Io.net.Server, responses: []const []const u8, requests: [][]const u8, allocator: std.mem.Allocator) !void {
+    const io = std.testing.io;
+    for (responses, requests) |response, *request| {
+        const stream = try server.accept(io);
+        defer stream.close(io);
+        var read_buffer: [4096]u8 = undefined;
+        var reader = stream.reader(io, &read_buffer);
+        var head: std.ArrayList(u8) = .empty;
+        while (!std.mem.endsWith(u8, head.items, "\r\n\r\n")) {
+            try head.appendSlice(allocator, try reader.interface.takeDelimiterInclusive('\n'));
+        }
+        request.* = head.items;
+        var write_buffer: [1024]u8 = undefined;
+        var writer = stream.writer(io, &write_buffer);
+        try writer.interface.writeAll(response);
+        try writer.interface.flush();
+    }
+}
+
+test "a request survives a closed connection, and its token stays with its host" {
+    const io = std.testing.io;
+    var harness: TestHarness = undefined;
+    harness.init();
+    defer harness.deinit();
+    const allocator = harness.arena.allocator();
+    var server_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer server_arena.deinit();
+
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    // The server closes each connection after a response that keeps it alive,
+    // so every request after the first starts on a connection that is gone.
+    const ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+    const responses = [_][]const u8{
+        ok,
+        "HTTP/1.1 301 Moved Permanently\r\nlocation: /renamed\r\ncontent-length: 4\r\n\r\ngone",
+        try allocator.print("HTTP/1.1 302 Found\r\nlocation: http://localhost:{d}/elsewhere\r\ncontent-length: 0\r\n\r\n", .{port}),
+        ok,
+        "HTTP/1.1 301 Moved Permanently\r\nlocation: /renamed\r\n\r\n",
+        "HTTP/1.1 404 Not Found\r\n\r\n",
+    };
+    var requests: [responses.len][]const u8 = undefined;
+    var serving = try io.concurrent(serveResponses, .{ &server, &responses, &requests, server_arena.allocator() });
+    defer serving.cancel(io) catch {};
+
+    var request: Hosts.Request = .{
+        .url = try allocator.print("http://127.0.0.1:{d}/first", .{port}),
+        .authorization = "Bearer secret",
+    };
+    try std.testing.expectEqualStrings("ok", (try harness.hosts.send(allocator, request)).body);
+    request.url = try allocator.print("http://127.0.0.1:{d}/second", .{port});
+    try std.testing.expectEqualStrings("ok", (try harness.hosts.send(allocator, request)).body);
+    request.method = .HEAD;
+    try std.testing.expectEqual(.not_found, (try harness.hosts.send(allocator, request)).status);
+    try serving.await(io);
+
+    for (requests, [_]struct { line: []const u8, authorized: bool }{
+        .{ .line = "GET /first ", .authorized = true },
+        .{ .line = "GET /second ", .authorized = true },
+        .{ .line = "GET /renamed ", .authorized = true },
+        .{ .line = "GET /elsewhere ", .authorized = false },
+        .{ .line = "HEAD /second ", .authorized = true },
+        .{ .line = "HEAD /renamed ", .authorized = true },
+    }) |got, expected| {
+        errdefer std.debug.print("{s}", .{got});
+        try std.testing.expect(std.mem.startsWith(u8, got, expected.line));
+        try std.testing.expectEqual(expected.authorized, std.mem.find(u8, got, "Bearer secret") != null);
+    }
+}
+
 test "a commit is read from one object or a list, and any other answer is an error" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3727,6 +3878,7 @@ test "the last change up to a commit is kept between runs" {
     var harness: TestHarness = undefined;
     harness.init();
     defer harness.deinit();
+    const tmp = &harness.tmp;
     const ctx = harness.context();
     const allocator = harness.arena.allocator();
 
@@ -3740,9 +3892,24 @@ test "the last change up to a commit is kept between runs" {
     other.platform = .codeberg;
     try std.testing.expectEqual(null, try readLastChange(allocator, ctx, other));
 
-    // A damaged file is no answer.
-    try writeLastChange(allocator, ctx, key, change[0..10]);
+    // A damaged line is no answer.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = try lastChangesCacheName(allocator, key), .data = ref ++ " " ++ change[0..10] });
     try std.testing.expectEqual(null, try readLastChange(allocator, ctx, key));
+
+    // Only the newest answers are kept, and each commit has one.
+    var buffer: [40]u8 = undefined;
+    for (0..kept_last_changes + 1) |i| {
+        var numbered = key;
+        numbered.ref = try std.mem.print(&buffer, "{d:0>40}", .{i});
+        try writeLastChange(allocator, ctx, numbered, change);
+        try writeLastChange(allocator, ctx, numbered, change);
+    }
+    for (0..kept_last_changes + 1) |i| {
+        var numbered = key;
+        numbered.ref = try std.mem.print(&buffer, "{d:0>40}", .{i});
+        try std.testing.expectEqual(i > 0, try readLastChange(allocator, ctx, numbered) != null);
+    }
+    try std.testing.expectEqual(kept_last_changes, std.mem.count(u8, try readLastChanges(allocator, ctx, key), "\n"));
 }
 
 test "a sha-only tag that cannot be updated says why and stays as it is" {
@@ -3805,12 +3972,12 @@ test "a sha-only tag that cannot be updated says why and stays as it is" {
         .{
             .url = tree ++ "main/typo",
             .update = .{ .path_not_found = .{ .head = new } },
-            .warning = "typo does not exist in example/repo at " ++ new ++ ". A branch name that contains `/` is not supported.",
+            .warning = "typo does not exist in example/repo at " ++ new ++ ". If the branch's name contains `/`, use the URL of a commit instead.",
         },
         .{
             .url = tree ++ "feature/x/src",
             .update = .{ .ref_not_found = "feature" },
-            .warning = "Found no public repository example/repo with the ref feature. A branch name that contains `/` is not supported.",
+            .warning = "example/repo has no ref feature, or the repository is missing or private. If the branch's name contains `/`, use the URL of a commit instead.",
         },
         .{
             .url = tree ++ gone ++ "/src",
