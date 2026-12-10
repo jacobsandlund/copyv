@@ -1278,7 +1278,9 @@ fn updateSlice(
     }
     if (pinned_only) return rewritePinnedSlice(allocator, migration, fc, updated_bytes, lines, match, current_line, tag, indent, .{ .formatted = base, .file = base_data }, ctx.force_eol);
 
-    const new_sha = if (ctx.freeze)
+    // A pending branch URL starts the slice where the branch is. Later updates
+    // follow the default branch from there.
+    const new_sha = if (ctx.freeze or (action == .get and source.pin() == null))
         base_sha
     else
         fetchSha(allocator, ctx, .{ .platform = platform, .repo = repo, .ref = "HEAD" }) catch |err| switch (err) {
@@ -3930,6 +3932,39 @@ test "a path from a URL is escaped for an API query without encoding it twice" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectEqualStrings("a%20b/c%2B%2B/%5Bid%5D.ts", try escapeUrlPath(arena.allocator(), "a%20b/c++/[id].ts"));
+}
+
+test "a pending slice starts where its branch is, then follows the default branch" {
+    const io = std.testing.io;
+    var harness: TestHarness = undefined;
+    harness.init();
+    defer harness.deinit();
+    const tmp = &harness.tmp;
+    const sha_cache = &harness.sha_cache;
+    const ctx = harness.context();
+
+    const branch = test_old_sha;
+    const head = test_new_sha;
+    try sha_cache.put(.{ .platform = .github, .repo = "example/repo", .ref = "HEAD" }, head);
+    try sha_cache.put(.{ .platform = .github, .repo = "example/repo", .ref = "release" }, branch);
+    const cache = "files/example/repo/f.js/";
+    try tmp.dir.createDirPath(io, cache ++ "1");
+    try tmp.dir.createDirPath(io, cache ++ "2");
+    try tmp.dir.writeFile(io, .{ .sub_path = cache ++ "1/" ++ branch[1..], .data = "one();\ntwo();\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = cache ++ "2/" ++ head[1..], .data = "zero();\none();\nthree();\n" });
+
+    const tag = "// copyv: " ++ test_url;
+    const end = "// copyv: end\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "destination.js", .data = tag ++ "release/f.js\n" ++ tag ++ "release/f.js#L1-L1 get\n" });
+    for ([_][]const u8{
+        tag ++ branch ++ "/f.js begin\none();\ntwo();\n" ++ end ++ tag ++ branch ++ "/f.js#L1-L1 begin\none();\n" ++ end,
+        tag ++ head ++ "/f.js begin\nzero();\none();\nthree();\n" ++ end ++ tag ++ head ++ "/f.js#L2-L2 begin\none();\n" ++ end,
+    }) |expected| {
+        try updateFile(ctx, tmp.dir, "destination.js");
+        const result = try tmp.dir.readFileAlloc(io, "destination.js", std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings(expected, result);
+    }
 }
 
 test "a sha-only tag moves to the head commit when what it names has changed" {

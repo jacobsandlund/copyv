@@ -49,6 +49,10 @@ keeps in sync with its source. A slice is whatever the URL selects — part of a
 function, one whole function, several of them, or the entire file when the URL
 carries no line numbers.
 
+A URL that names a branch starts the slice at that branch's current commit.
+Later updates follow the repository's default branch, whichever branch the
+slice came from.
+
 When Git matches the first selected line across revisions, copyv follows it.
 New lines above that opening stay outside the slice. New lines between
 selected lines are included, and so are new lines directly below the last
