@@ -1,3 +1,3 @@
 function outer() {
-  // copyv: https://github.com/TryGhost/Ghost/blob/main/apps/portal/src/actions.js#L81-L121 get
+  // copyv: https://github.com/moment/moment/blob/485d9a7d709bd5f3869a7ad24630cf0746d072dc/src/lib/create/from-array.js#L128-L187 get
 }
