@@ -114,6 +114,9 @@ const GlobalContext = struct {
     /// names, and leave existing slices alone.
     freeze: bool = false,
     force_eol: ?Eol = null,
+    /// Move pinned `sha-only` tags to the head commit even when no commit has
+    /// touched what they name.
+    force_sha: bool = false,
     /// Bring existing slices up to date with the current version of copyv and
     /// do nothing else: no slice is moved to a newer version. Unlike a
     /// reindent, which works on existing slices in the same way, it also
@@ -1783,7 +1786,11 @@ fn updateShaOnlyTag(
         },
     };
     if (source.pin()) |pin| {
-        std.log.info("{s}[{d}]: {s} changed upstream between {s} and {s}", .{ fc.name, fc.line_number, source.subject(), pin, sha });
+        if (ctx.force_sha and source.path.len > 0) {
+            std.log.info("{s}[{d}]: Forced {s} from {s} to {s} without checking whether it changed", .{ fc.name, fc.line_number, source.path, pin, sha });
+        } else {
+            std.log.info("{s}[{d}]: {s} changed upstream between {s} and {s}", .{ fc.name, fc.line_number, source.subject(), pin, sha });
+        }
     } else {
         std.log.info("{s}[{d}]: Pinned {s} at {s}", .{ fc.name, fc.line_number, source.subject(), sha });
     }
@@ -2324,7 +2331,16 @@ const SourceUrl = struct {
         if (source.path.len == 0) return .{ .move_to = head };
 
         var last_change: ?[]const u8 = null;
-        if (source.pin()) |old_sha| {
+        if (ctx.force_sha) {
+            // Whether the path changed does not matter, but a pin that is gone
+            // still needs the user's attention.
+            if (source.pin()) |old_sha| {
+                _ = source.fetch(allocator, ctx, .commit, old_sha) catch |err| switch (err) {
+                    FetchError.NotFound => return .{ .pin_not_found = old_sha },
+                    else => |e| return e,
+                };
+            }
+        } else if (source.pin()) |old_sha| {
             last_change = source.fetch(allocator, ctx, .last_change, head) catch |err| switch (err) {
                 FetchError.NotFound => return .{ .path_not_found = .{ .head = head } },
                 else => |e| return e,
@@ -2349,7 +2365,17 @@ const SourceUrl = struct {
         // A deletion or a move upstream is also a change, but following it
         // would leave a dead link that never sees another one.
         _ = source.fetch(allocator, ctx, .path_exists, head) catch |err| switch (err) {
-            FetchError.NotFound => return .{ .path_not_found = .{ .head = head, .last_change = last_change } },
+            FetchError.NotFound => {
+                // A forced move has not needed this until now, to say what
+                // deleted the path.
+                if (ctx.force_sha and source.pin() != null) {
+                    last_change = source.fetch(allocator, ctx, .last_change, head) catch |change_err| switch (change_err) {
+                        FetchError.NotFound => null,
+                        else => |e| return e,
+                    };
+                }
+                return .{ .path_not_found = .{ .head = head, .last_change = last_change } };
+            },
             else => |e| return e,
         };
         return .{ .move_to = head };
@@ -3988,12 +4014,16 @@ test "a sha-only tag that cannot be updated says why and stays as it is" {
         },
         .{ .url = tree ++ old ++ "/src", .update = .{ .move_to = new }, .warning = null },
     };
-    for (cases) |case| {
-        errdefer std.debug.print("{s}\n", .{case.url});
-        const source = try SourceUrl.parse(case.url);
-        const update = try source.fetchUpdate(allocator, ctx);
-        try std.testing.expectEqualDeep(case.update, update);
-        try std.testing.expectEqualDeep(case.warning, try update.warning(allocator, source));
+    // A forced move stays put for the same reasons.
+    for ([_]bool{ false, true }) |force_sha| {
+        ctx.force_sha = force_sha;
+        for (cases) |case| {
+            errdefer std.debug.print("{s}, forced: {}\n", .{ case.url, force_sha });
+            const source = try SourceUrl.parse(case.url);
+            const update = try source.fetchUpdate(allocator, ctx);
+            try std.testing.expectEqualDeep(case.update, update);
+            try std.testing.expectEqualDeep(case.warning, try update.warning(allocator, source));
+        }
     }
 
     const tag = "// copyv: " ++ tree;
@@ -4003,8 +4033,9 @@ test "a sha-only tag that cannot be updated says why and stays as it is" {
         "// copyv: https://github.com/example/repo/blob/feature/x/f.js begin\nlocal();\n// copyv: end\n";
     // These need a host that is refusing requests.
     const unanswered = tag ++ "other/src sha-only\n// copyv: https://github.com/example/repo/blob/other/f.js\n";
-    for ([_]bool{ false, true }) |freeze| {
-        ctx.freeze = freeze;
+    for ([_]struct { freeze: bool = false, force_sha: bool = false }{ .{}, .{ .freeze = true }, .{ .force_sha = true } }) |option| {
+        ctx.freeze = option.freeze;
+        ctx.force_sha = option.force_sha;
         for ([_]bool{ false, true }) |rate_limited| {
             harness.hosts.github_rate_limited = rate_limited;
             const file = if (rate_limited) pinned_tags ++ pending_tags ++ slices ++ unanswered else pinned_tags ++ pending_tags ++ slices;
@@ -4164,10 +4195,19 @@ test "a sha-only tag moves to the head commit when what it names has changed" {
     try sha_cache.put(.{ .query = .path_exists, .platform = .github, .repo = repo, .ref = new, .path = "changed" }, new);
     try sha_cache.put(.{ .query = .path_exists, .platform = .github, .repo = repo, .ref = branch, .path = "changed" }, branch);
     try sha_cache.put(.{ .query = .path_exists, .platform = .github, .repo = repo, .ref = new, .path = "f.js" }, new);
+    // Without an answer for its last change, only a forced move succeeds.
+    try sha_cache.put(.{ .platform = .github, .repo = repo, .ref = old }, old);
+    try sha_cache.put(.{ .query = .path_exists, .platform = .github, .repo = repo, .ref = new, .path = "unasked" }, new);
+    try sha_cache.put(.{ .query = .path_exists, .platform = .github, .repo = repo, .ref = new, .path = "same" }, new);
     try tmp.dir.createDirPath(io, "files/example/repo/f.js/1");
     try tmp.dir.createDirPath(io, "files/example/repo/f.js/2");
     try tmp.dir.writeFile(io, .{ .sub_path = "files/example/repo/f.js/1/" ++ old[1..], .data = "one();\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "files/example/repo/f.js/2/" ++ new[1..], .data = "two();\n" });
+    for ([_][]const u8{ old, new }) |sha| {
+        const dir = try std.fs.path.join(harness.arena.allocator(), &.{ "files/example/repo/still.js", sha[0..1] });
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(harness.arena.allocator(), &.{ dir, sha[1..] }), .data = "one();\n" });
+    }
 
     const url = "https://github.com/example/repo";
     const tree = "// copyv: " ++ url ++ "/tree/";
@@ -4178,6 +4218,7 @@ test "a sha-only tag moves to the head commit when what it names has changed" {
     // Each tag is a single line, so what is below it is read as usual.
     const slice = blob ++ old ++ "/f.js begin\none();\n" ++ end;
     const updated_slice = blob ++ new ++ "/f.js begin\ntwo();\n" ++ end;
+    const still = blob ++ old ++ "/still.js begin\none();\n" ++ end;
     const nested = blob ++ old ++ "/f.js freeze\n" ++ frozen ++ pinned ++ "local();\n" ++ end;
 
     const Case = struct {
@@ -4189,6 +4230,7 @@ test "a sha-only tag moves to the head commit when what it names has changed" {
         reindent: ?Reindent = null,
         freeze: bool = false,
         force_eol: ?Eol = null,
+        force_sha: bool = false,
         update_mode: UpdateMode = .all,
         platform_filter: PlatformFilter = .{},
         rerange: ?Rerange = null,
@@ -4227,6 +4269,22 @@ test "a sha-only tag moves to the head commit when what it names has changed" {
             .rerange = .{ .range = .{ .start = 1, .end = 1 } },
             .file = pinned ++ frozen ++ blob ++ old ++ "/f.js#L1-L1 begin\none();\n" ++ end,
         },
+        .{
+            .force_sha = true,
+            .file = tree ++ old ++ "/same sha-only\n" ++ tree ++ old ++ "/unasked sha-only\n" ++ tree ++ old ++ " sha-only\n" ++ frozen ++ slice,
+            .expected = tree ++ new ++ "/same sha-only\n" ++ tree ++ new ++ "/unasked sha-only\n" ++ tree ++ new ++ " sha-only\n" ++ frozen ++ updated_slice,
+        },
+        // At the head, not even the path is looked up.
+        .{ .force_sha = true, .file = tree ++ new ++ "/unknown sha-only\n" },
+        .{ .force_sha = true, .file = nested },
+        .{ .force_sha = true, .platform_filter = .{ .github = false }, .file = pinned },
+        // The slice's content is the same at both commits.
+        .{
+            .force_sha = true,
+            .update_mode = .changed,
+            .file = tree ++ old ++ "/same sha-only\n" ++ still,
+            .expected = tree ++ new ++ "/same sha-only\n" ++ still,
+        },
     };
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
@@ -4235,6 +4293,7 @@ test "a sha-only tag moves to the head commit when what it names has changed" {
         ctx.reindent = case.reindent;
         ctx.freeze = case.freeze;
         ctx.force_eol = case.force_eol;
+        ctx.force_sha = case.force_sha;
         ctx.update_mode = case.update_mode;
         ctx.platform_filter = case.platform_filter;
         ctx.rerange = case.rerange;
@@ -5091,6 +5150,10 @@ const usage_text =
     \\                                migrated to this version of copyv
     \\      --force-lf                Write every visited slice with LF endings
     \\      --force-crlf              Write every visited slice with CRLF endings
+    \\      --force-sha               Move every visited sha-only tag to the latest
+    \\                                commit, even when the file or directory it
+    \\                                names has not changed. Slices are unaffected,
+    \\                                and `sha-only freeze` tags stay put
     \\      --platform=<host>         Update only slices from <host> (repeatable)
     \\      --no-platform=<host>      Skip slices from <host> (repeatable)
     \\      --verbose                 Log each file and slice as it is visited
@@ -5110,6 +5173,32 @@ const usage_text =
     \\Options may appear before or after paths; `--` ends option parsing.
     \\
 ;
+
+/// Names the option that leaves pinned `sha-only` tags alone, which
+/// `--force-sha` would otherwise be given beside to no effect.
+fn forceShaConflict(options: struct {
+    pinned: bool = false,
+    freeze: bool = false,
+    migrate: bool = false,
+    reindent: bool = false,
+    rerange: bool = false,
+}) ?[]const u8 {
+    if (options.pinned) return "--pinned";
+    if (options.freeze) return "--freeze";
+    if (options.migrate) return "--migrate";
+    if (options.reindent) return "--reindent";
+    if (options.rerange) return "--rerange";
+    return null;
+}
+
+test "--force-sha is rejected beside an option that leaves pinned sha-only tags alone" {
+    try std.testing.expectEqual(null, forceShaConflict(.{}));
+    try std.testing.expectEqualStrings("--pinned", forceShaConflict(.{ .pinned = true }).?);
+    try std.testing.expectEqualStrings("--freeze", forceShaConflict(.{ .freeze = true }).?);
+    try std.testing.expectEqualStrings("--migrate", forceShaConflict(.{ .migrate = true }).?);
+    try std.testing.expectEqualStrings("--reindent", forceShaConflict(.{ .reindent = true }).?);
+    try std.testing.expectEqualStrings("--rerange", forceShaConflict(.{ .rerange = true }).?);
+}
 
 fn printUsage(io: std.Io, file: std.Io.File) void {
     var buffer: [256]u8 = undefined;
@@ -5143,6 +5232,7 @@ pub fn main(init: std.process.Init) !void {
     var verbose = false;
     var update_mode: UpdateMode = .all;
     var force_eol: ?Eol = null;
+    var force_sha = false;
     var pinned = false;
     var freeze = false;
     var migrate = false;
@@ -5235,6 +5325,8 @@ pub fn main(init: std.process.Init) !void {
             force_eol = .lf;
         } else if (std.mem.eql(u8, arg, "--force-crlf")) {
             force_eol = .crlf;
+        } else if (std.mem.eql(u8, arg, "--force-sha")) {
+            force_sha = true;
         } else {
             fatal("Unknown option: {s}", .{arg});
         }
@@ -5252,6 +5344,18 @@ pub fn main(init: std.process.Init) !void {
                 "so stale line endings would not be rewritten",
             .{},
         );
+    }
+
+    if (force_sha) {
+        if (forceShaConflict(.{
+            .pinned = pinned,
+            .freeze = freeze,
+            .migrate = migrate,
+            .reindent = reindent != null,
+            .rerange = rerange != null,
+        })) |option| {
+            fatal("--force-sha moves pinned sha-only tags and cannot be combined with {s}, which leaves them alone", .{option});
+        }
     }
 
     if (rerange != null) {
@@ -5369,6 +5473,7 @@ pub fn main(init: std.process.Init) !void {
         .rerange = rerange,
         .freeze = freeze,
         .force_eol = force_eol,
+        .force_sha = force_sha,
         .migrate = migrate,
         .reindent = reindent,
         .new_slice_indent = new_slice_indent,
