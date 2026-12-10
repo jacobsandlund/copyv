@@ -200,15 +200,34 @@ the branch with its current commit, and a repository URL with no branch gets
 the latest commit. After that, copyv moves the tag to the latest commit on the
 default branch only when the file or directory has changed since the commit on
 the tag. For a whole repository, any new commit counts. If the path no longer
-exists upstream, copyv warns and leaves the tag as it is.
+exists upstream, copyv leaves the tag as it is and names the last commit that
+changed the path, which is the one that deleted or moved it.
 
 Use `sha-only freeze` to keep the tag at its commit. `copyv --freeze` pins
 pending `sha-only` tags and adds `freeze` to them, while `--pinned`,
 `--migrate` and `--reindent` leave all `sha-only` tags alone. The tag takes no
 line numbers and no `indent` setting.
 
-Checking a GitHub path can take several API requests. Set `GITHUB_TOKEN` to
-raise GitHub's rate limit if you track many of them.
+A branch or tag whose name contains `/`, such as `release/1.x`, is not
+supported in a URL, for slices and `sha-only` tags alike: copyv reads only
+`release` as the name. Use a commit URL instead.
+
+### GitHub's rate limit
+
+GitHub allows 60 API requests an hour without a token, and slices and
+`sha-only` tags share them. A run spends:
+
+- one request for each repository's latest commit
+- one for each branch named in a pending URL
+- one or two for each `sha-only` path in a repository with new commits, and
+  one more when that path has changed
+
+Copied files are downloaded without the API. When the limit runs out, copyv
+says so once and leaves the remaining GitHub slices and tags as they are until
+a later run. Set `GITHUB_TOKEN` to a GitHub token to raise the limit to 5000 an
+hour.
+
+### Example
 
 In the Neovim example, a regular update merges in the latest changes, including [commit `286628d`](https://github.com/nvim-telescope/telescope.nvim/commit/286628d9f2056cc71d3f3871b5ca4f3209de0dbf) which adds a missing `<leader>`, and updates the SHA:
 
