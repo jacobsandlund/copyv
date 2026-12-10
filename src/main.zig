@@ -654,7 +654,9 @@ fn updateFile(
     }
     if (has_conflicts) {
         const prefix_result = try std.process.run(allocator, ctx.io, .{
-            .cwd = .{ .dir = dir },
+            // A file named on the command line comes with the current
+            // directory, whose handle is not one a child can be started in.
+            .cwd = if (dir.handle == std.Io.Dir.cwd().handle) .inherit else .{ .dir = dir },
             .argv = &.{ "git", "rev-parse", "--show-prefix" },
         });
         const prefix = std.mem.trimEnd(u8, prefix_result.stdout, &std.ascii.whitespace);
